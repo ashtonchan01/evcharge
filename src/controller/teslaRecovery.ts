@@ -113,15 +113,60 @@ export function budgetBlocksPaidCalls(input: {
   return !input.sessionCredit && !input.sessionBundleOpen;
 }
 
-export function isVehicleDataUnreachable(err: unknown): boolean {
+/** Client-side fetch timeout or HTTP 408 whose body is only a transient timeout (not asleep/offline). */
+export function isVehicleDataTransientTimeout(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (/timed out after/i.test(err.message)) return true;
   const status = (err as { status?: number }).status;
-  if (status === 408 || status === 504) return true;
   const msg = err.message.toLowerCase();
-  if (/asleep|vehicle unavailable|could not wake/i.test(msg)) return true;
-  if (msg.includes("http 408") || msg.includes("http 504")) return true;
+  if (status === 504) return true;
+  if (msg.includes("http 504")) return true;
+  if (status === 408 || msg.includes("http 408")) {
+    if (/\btimeout\b/.test(msg) && !/offline|asleep|unavailable|could not wake/i.test(msg)) return true;
+  }
   return false;
+}
+
+/** Vehicle is offline, deep-asleep, or otherwise unavailable — not a mere HTTP timeout. */
+export function isVehicleDataAsleep(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (isVehicleDataTransientTimeout(err)) return false;
+  const status = (err as { status?: number }).status;
+  if (status === 408) return true;
+  const msg = err.message.toLowerCase();
+  if (/asleep|vehicle unavailable|could not wake|offline or asleep/i.test(msg)) return true;
+  if (msg.includes("http 408")) return true;
+  return false;
+}
+
+export function isVehicleDataUnreachable(err: unknown): boolean {
+  return isVehicleDataTransientTimeout(err) || isVehicleDataAsleep(err);
+}
+
+/** Latch vehicleDataPaused only for asleep/unavailable — transient timeouts retry on the recovery gap. */
+export function shouldPauseVehicleDataAfterError(err: unknown): boolean {
+  if (isVehicleDataTransientTimeout(err)) return false;
+  if (!(err instanceof Error)) return true;
+  if (isVehicleDataAsleep(err)) return true;
+  const status = (err as { status?: number }).status;
+  if (status !== undefined && status >= 400) return true;
+  if (/vehicle unavailable|could not wake/i.test(err.message.toLowerCase())) return true;
+  return true;
+}
+
+export function surplusReadyToStart(input: {
+  surplusW: number;
+  minSurplusStartW: number;
+  aboveStartThresholdCount: number;
+  stableCyclesToStart: number;
+}): boolean {
+  if (input.surplusW < input.minSurplusStartW) return false;
+  return input.aboveStartThresholdCount >= input.stableCyclesToStart;
+}
+
+export function wakeCooldownOpen(now: number, lastWakeAttemptAt: number, wakeCooldownMs: number): boolean {
+  if (lastWakeAttemptAt <= 0) return true;
+  return now - lastWakeAttemptAt >= Math.max(wakeCooldownMs, 1);
 }
 
 export function vehicleDataDayKey(nowMs: number, timeZone: string): string {
@@ -228,10 +273,16 @@ export interface RecoveryPlanInput {
   /** When the budget hold ends. 0 if the hold is indefinite (mode forced on). */
   budgetUntil: number;
   /**
-   * After vehicle_data fails (408/asleep/timeout/etc.) automatic polls stop
-   * until telemetry shows plugged-in activity or the owner turns solar on.
+   * After vehicle_data fails because the car is asleep/offline, automatic
+   * polls stop until telemetry, a wake attempt, or the owner turns solar on.
+   * Transient HTTP timeouts do not set this flag.
    */
   vehicleDataPaused?: boolean;
+  /** Solar surplus has met the same threshold used for charge_start. */
+  surplusStartReady?: boolean;
+  /** Stop further wake_up after unplugged / charge-complete until state changes. */
+  wakeSuppressed?: boolean;
+  wakeCooldownMs?: number;
 }
 
 export interface RecoveryPlan {
@@ -302,6 +353,30 @@ export function planRecovery(input: RecoveryPlanInput): RecoveryPlan {
     wait,
     nextAttemptAt: pollDue ? input.now : null,
   };
+}
+
+/** After an asleep/offline vehicle_data miss while solar charging is active. */
+export function shouldWakeAfterAsleepMiss(input: {
+  now: number;
+  solarEnabled: boolean;
+  quietHours: boolean;
+  budgetBlocked: boolean;
+  rateLimitedUntil: number;
+  authPausedUntil?: number;
+  suppressWake?: boolean;
+  wakeSuppressed?: boolean;
+  surplusStartReady: boolean;
+  lastWakeAttemptAt: number;
+  wakeCooldownMs: number;
+  vehicleDataPaused: boolean;
+}): boolean {
+  if (!input.solarEnabled || input.quietHours) return false;
+  if (input.rateLimitedUntil > input.now || (input.authPausedUntil ?? 0) > input.now) return false;
+  if (input.budgetBlocked) return false;
+  if (input.suppressWake || input.wakeSuppressed) return false;
+  if (!input.surplusStartReady) return false;
+  if (!input.vehicleDataPaused) return false;
+  return wakeCooldownOpen(input.now, input.lastWakeAttemptAt, input.wakeCooldownMs);
 }
 
 /** True when a vehicle_data / telemetry snapshot shows the car is online. */

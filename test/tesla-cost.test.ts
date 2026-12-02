@@ -25,10 +25,16 @@ import {
   classifyTeslaBlock,
   commandGapElapsed,
   dailyVehicleDataCapReached,
+  isVehicleDataAsleep,
+  isVehicleDataTransientTimeout,
   planRecovery,
+  shouldPauseVehicleDataAfterError,
   shouldSkipVehicleDataPoll,
+  shouldWakeAfterAsleepMiss,
+  surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
   vehicleDataDayKey,
+  wakeCooldownOpen,
 } from "../src/controller/teslaRecovery.ts";
 
 const FIVE_MIN = 300_000;
@@ -917,5 +923,296 @@ describe("enable solar inside the recovery gap", () => {
     await internal.tick();
     assert.equal(wakes.length, 0);
     assert.equal(polls.length, 1, "no extra poll while paused after the enable probe fails");
+  });
+});
+
+describe("vehicle_data 408 timeout vs asleep", () => {
+  it("classifies transient HTTP 408 timeout separately from offline/asleep", async () => {
+    const { TeslaApiError } = await import("../src/tesla/client.ts");
+    const timeout = new TeslaApiError(
+      'Tesla request GET failed: HTTP 408 {"response":null,"error":"{\\"error\\": \\"timeout\\"}"}',
+      408
+    );
+    const asleep = new TeslaApiError(
+      "Tesla request GET failed: HTTP 408 vehicle unavailable: vehicle is offline or asleep",
+      408
+    );
+    assert.equal(isVehicleDataTransientTimeout(timeout), true);
+    assert.equal(isVehicleDataAsleep(timeout), false);
+    assert.equal(isVehicleDataAsleep(asleep), true);
+    assert.equal(shouldPauseVehicleDataAfterError(timeout), false);
+    assert.equal(shouldPauseVehicleDataAfterError(asleep), true);
+  });
+
+  it("does not latch vehicleDataPaused on a transient 408 timeout and polls again on the next gap", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { TeslaApiError } = await import("../src/tesla/client.ts");
+    const { config } = await import("../src/config.ts");
+
+    let calls = 0;
+    const goodwe = {
+      async getSnapshot() {
+        return {
+          timestamp: new Date(),
+          pvPowerW: 4000,
+          loadPowerW: 500,
+          gridPowerW: -3500,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJ3TESTVIN000001",
+      setVehicleTag() {},
+      async getChargeState() {
+        calls += 1;
+        if (calls === 1) {
+          throw new TeslaApiError('HTTP 408 {"error": "timeout"}', 408);
+        }
+        return {
+          chargingState: "Charging",
+          chargeAmps: 18,
+          chargeLimitSoc: 90,
+          batteryLevel: 50,
+          chargerVoltage: 240,
+          chargerActualCurrent: 18,
+          pluggedIn: true,
+          timestamp: new Date(),
+        };
+      },
+      async wakeUp() {
+        throw new Error("must not wake");
+      },
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      lastFallbackAttemptAt: number;
+      vehicleDataPaused: boolean;
+    };
+
+    controller.setEnabled(true, "test");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(internal.vehicleDataPaused, false, "transient timeout must not pause");
+
+    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
+    await internal.tick();
+    assert.equal(calls, 2, "next recovery gap may poll again");
+    assert.equal(internal.vehicleDataPaused, false);
+    assert.equal(controller.getStatus().vehicle?.chargingState, "Charging");
+  });
+});
+
+describe("asleep wake with solar surplus", () => {
+  it("wakes when enabled, surplus is ready, and cooldown allows it", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { TeslaApiError } = await import("../src/tesla/client.ts");
+    const { config } = await import("../src/config.ts");
+
+    const polls: number[] = [];
+    const wakes: number[] = [];
+    let online = false;
+    const goodwe = {
+      async getSnapshot() {
+        return {
+          timestamp: new Date(),
+          pvPowerW: 4500,
+          loadPowerW: 400,
+          gridPowerW: -4100,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJ3TESTVIN000001",
+      setVehicleTag() {},
+      async getChargeState() {
+        polls.push(Date.now());
+        if (!online) {
+          throw new TeslaApiError("HTTP 408 vehicle unavailable: vehicle is offline or asleep", 408);
+        }
+        return {
+          chargingState: "Stopped",
+          chargeAmps: 5,
+          chargeLimitSoc: 90,
+          batteryLevel: 40,
+          chargerVoltage: 240,
+          chargerActualCurrent: 0,
+          pluggedIn: true,
+          timestamp: new Date(),
+        };
+      },
+      async wakeUp() {
+        wakes.push(Date.now());
+        online = true;
+      },
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      tickInFlight: boolean;
+      lastFallbackAttemptAt: number;
+      lastWakeAttemptAt: number;
+      aboveStartThresholdCount: number;
+      vehicleDataPaused: boolean;
+    };
+
+    controller.setEnabled(true, "test");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    internal.aboveStartThresholdCount = config.stableCyclesToStart;
+    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
+    await internal.tick();
+    assert.equal(wakes.length, 1);
+    assert.ok(polls.length >= 2, "polls before and after wake");
+    assert.equal(internal.vehicleDataPaused, false);
+  });
+
+  it("does not wake when disabled or surplus is below the start threshold", () => {
+    const base = {
+      now: 1_000_000,
+      quietHours: false,
+      budgetBlocked: false,
+      rateLimitedUntil: 0,
+      suppressWake: false,
+      wakeSuppressed: false,
+      lastWakeAttemptAt: 0,
+      wakeCooldownMs: THIRTY_MIN,
+      vehicleDataPaused: true,
+    };
+    assert.equal(
+      shouldWakeAfterAsleepMiss({
+        ...base,
+        solarEnabled: false,
+        surplusStartReady: true,
+      }),
+      false
+    );
+    assert.equal(
+      shouldWakeAfterAsleepMiss({
+        ...base,
+        solarEnabled: true,
+        surplusStartReady: false,
+      }),
+      false
+    );
+    assert.equal(
+      surplusReadyToStart({
+        surplusW: 2000,
+        minSurplusStartW: 1200,
+        aboveStartThresholdCount: 1,
+        stableCyclesToStart: 2,
+      }),
+      false
+    );
+  });
+
+  it("enforces wake cooldown to prevent wake loops", () => {
+    assert.equal(wakeCooldownOpen(100_000, 90_000, THIRTY_MIN), false);
+    assert.equal(wakeCooldownOpen(100_000 + THIRTY_MIN, 90_000, THIRTY_MIN), true);
+    const base = {
+      now: 1_000_000,
+      solarEnabled: true,
+      quietHours: false,
+      budgetBlocked: false,
+      rateLimitedUntil: 0,
+      suppressWake: false,
+      wakeSuppressed: false,
+      surplusStartReady: true,
+      lastWakeAttemptAt: 1_000_000 - 60_000,
+      wakeCooldownMs: THIRTY_MIN,
+      vehicleDataPaused: true,
+    };
+    assert.equal(shouldWakeAfterAsleepMiss(base), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...base, lastWakeAttemptAt: 1_000_000 - THIRTY_MIN - 1 }), true);
+  });
+
+  it("suppresses further wakes after waking an unplugged car", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { TeslaApiError } = await import("../src/tesla/client.ts");
+    const { config } = await import("../src/config.ts");
+
+    let wakes = 0;
+    let woke = false;
+    const unplugged = {
+      chargingState: "Disconnected",
+      chargeAmps: 0,
+      chargeLimitSoc: 90,
+      batteryLevel: 50,
+      chargerVoltage: 0,
+      chargerActualCurrent: 0,
+      pluggedIn: false,
+      timestamp: new Date(),
+    };
+    const goodwe = {
+      async getSnapshot() {
+        return {
+          timestamp: new Date(),
+          pvPowerW: 5000,
+          loadPowerW: 400,
+          gridPowerW: -4600,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJ3TESTVIN000001",
+      setVehicleTag() {},
+      async getChargeState() {
+        if (!woke) {
+          throw new TeslaApiError("HTTP 408 vehicle unavailable: vehicle is offline or asleep", 408);
+        }
+        return { ...unplugged, timestamp: new Date() };
+      },
+      async wakeUp() {
+        wakes += 1;
+        woke = true;
+      },
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      lastFallbackAttemptAt: number;
+      lastWakeAttemptAt: number;
+      aboveStartThresholdCount: number;
+      wakeSuppressed: boolean;
+    };
+
+    controller.setEnabled(true, "test");
+    for (let i = 0; i < 50 && internal.tickInFlight; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    internal.aboveStartThresholdCount = config.stableCyclesToStart;
+    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
+    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 5_000;
+    (internal as unknown as { vehicleDataPaused: boolean }).vehicleDataPaused = true;
+
+    await internal.tick();
+    for (let i = 0; i < 50 && internal.tickInFlight; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(wakes, 1);
+    assert.equal(internal.wakeSuppressed, true);
+
+    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
+    await internal.tick();
+    assert.equal(wakes, 1, "wake stays suppressed while unplugged");
   });
 });
