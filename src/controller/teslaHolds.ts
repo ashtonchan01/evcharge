@@ -13,6 +13,8 @@ export interface PersistedTeslaHolds {
   suppressWake: boolean;
   /** Stop automatic vehicle_data until telemetry or owner enable. */
   vehicleDataPaused?: boolean;
+  /** After wake, unplugged or charge-complete — no further wake_up until reset. */
+  wakeSuppressed?: boolean;
   vehicle: VehicleChargeState | null;
 }
 
@@ -22,6 +24,7 @@ const EMPTY: PersistedTeslaHolds = {
   authPausedUntil: 0,
   suppressWake: false,
   vehicleDataPaused: false,
+  wakeSuppressed: false,
   vehicle: null,
 };
 
@@ -59,6 +62,7 @@ export function loadTeslaHolds(): PersistedTeslaHolds {
       authPausedUntil: Number(parsed.authPausedUntil) || 0,
       suppressWake: Boolean(parsed.suppressWake),
       vehicleDataPaused: Boolean(parsed.vehicleDataPaused),
+      wakeSuppressed: Boolean(parsed.wakeSuppressed),
       vehicle: restored,
     };
   } catch {
@@ -74,6 +78,7 @@ export function saveTeslaHolds(holds: PersistedTeslaHolds): void {
     authPausedUntil: holds.authPausedUntil,
     suppressWake: holds.suppressWake,
     vehicleDataPaused: holds.vehicleDataPaused ?? false,
+    wakeSuppressed: holds.wakeSuppressed ?? false,
     vehicle: holds.vehicle
       ? { ...holds.vehicle, timestamp: holds.vehicle.timestamp.toISOString() }
       : null,

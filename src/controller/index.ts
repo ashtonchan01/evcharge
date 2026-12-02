@@ -13,11 +13,15 @@ import {
   chargeStartConfirmShouldPoll,
   classifyTeslaBlock,
   dailyVehicleDataCapReached,
+  isVehicleDataAsleep,
   isVehicleDataUnreachable,
   planRecovery,
   RecoveryPlan,
+  shouldPauseVehicleDataAfterError,
   shouldSkipVehicleDataPoll,
+  shouldWakeAfterAsleepMiss,
   startStopSendGapOpen,
+  surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
   TeslaWait,
   vehicleDataDayKey,
@@ -145,6 +149,8 @@ export class ChargeController extends EventEmitter {
   private dailyVehicleDataCapWarned = false;
   /** Stops automatic vehicle_data after a failed read until telemetry or user enable. */
   private vehicleDataPaused = false;
+  /** No further wake_up until re-enable, vehicle change, or plugged-in telemetry. */
+  private wakeSuppressed = false;
   // Set on a 403/429 from Tesla - a hard signal to stop calling Tesla
   // entirely (reads, commands, wake_up) until this time, rather than
   // retrying every cycle into an account-level block that retrying won't
@@ -201,6 +207,7 @@ export class ChargeController extends EventEmitter {
       this.status.vehicle = saved.vehicle;
     }
     if (saved.vehicleDataPaused) this.vehicleDataPaused = true;
+    if (saved.wakeSuppressed) this.wakeSuppressed = true;
     if (this.rateLimitedUntil > now || this.authPausedUntil > now || this.budgetHoldActive()) this.publishBlockStatus();
   }
 
@@ -211,6 +218,7 @@ export class ChargeController extends EventEmitter {
       authPausedUntil: this.authPausedUntil,
       suppressWake: this.suppressWake,
       vehicleDataPaused: this.vehicleDataPaused,
+      wakeSuppressed: this.wakeSuppressed,
       vehicle: this.lastPolledVehicle,
     });
   }
@@ -351,6 +359,7 @@ export class ChargeController extends EventEmitter {
     this.belowStopThresholdCount = 0;
     saveSolarEnabled(enabled);
     if (enabled) {
+      this.wakeSuppressed = false;
       // Do not spend a paid probe during a billing/rate-limit hold, or when
       // the last snapshot already shows the car online. Otherwise contact
       // Tesla now: one vehicle_data read, then one wake if that read gets
@@ -397,6 +406,7 @@ export class ChargeController extends EventEmitter {
     this.haveFreshControlState = false;
     this.consecutiveFailures = 0;
     this.vehicleDataPaused = false;
+    this.wakeSuppressed = false;
     this.lastCommandedAmps = null;
     this.lastAmpAcceptedAt = 0;
     // Drop the previous car's charge snapshot from the holds file so a
@@ -611,11 +621,39 @@ export class ChargeController extends EventEmitter {
 
     if (telemetryResumesVehicleDataPoll(hint, now, config.tesla.telemetryStaleMs)) {
       this.vehicleDataPaused = false;
+      this.wakeSuppressed = false;
       this.consecutiveFailures = 0;
     }
 
     const plan = this.recoveryPlan(now, hintFresh);
     this.publishTeslaWait(plan);
+
+    if (
+      !hintFresh &&
+      this.vehicleDataPaused &&
+      !this.sessionProbePending &&
+      shouldWakeAfterAsleepMiss({
+        now,
+        solarEnabled: this.status.override.enabled,
+        quietHours: this.isWithinQuietHours(now),
+        budgetBlocked: this.budgetHoldActive(),
+        rateLimitedUntil: this.rateLimitedUntil,
+        authPausedUntil: this.authPausedUntil,
+        suppressWake: this.suppressWake,
+        wakeSuppressed: this.wakeSuppressed,
+        surplusStartReady: this.surplusStartReady(this.status.surplusW),
+        lastWakeAttemptAt: this.lastWakeAttemptAt,
+        wakeCooldownMs: config.tesla.wakeCooldownMs,
+        vehicleDataPaused: this.vehicleDataPaused,
+      })
+    ) {
+      await this.attemptWakeAndPoll();
+      if (this.haveFreshControlState && this.lastPolledVehicle) {
+        const follow = this.recoveryPlan(Date.now(), hintFresh);
+        this.publishTeslaWait(follow);
+        return this.lastPolledVehicle;
+      }
+    }
 
     if (plan.wait === "rate_limited" || plan.wait === "budget" || plan.wait === "quiet_hours") {
       this.haveFreshControlState = hintFresh && plan.wait !== "rate_limited";
@@ -866,6 +904,16 @@ export class ChargeController extends EventEmitter {
     return true;
   }
 
+  private surplusStartReady(surplusW: number | null): boolean {
+    if (surplusW === null) return false;
+    return surplusReadyToStart({
+      surplusW,
+      minSurplusStartW: config.minSurplusStartW,
+      aboveStartThresholdCount: this.aboveStartThresholdCount,
+      stableCyclesToStart: config.stableCyclesToStart,
+    });
+  }
+
   private recoveryPlan(now: number, telemetryFresh: boolean): RecoveryPlan {
     return planRecovery({
       now,
@@ -890,6 +938,9 @@ export class ChargeController extends EventEmitter {
       quietHours: this.isWithinQuietHours(now),
       budgetUntil: this.budgetUntil,
       vehicleDataPaused: this.vehicleDataPaused,
+      surplusStartReady: this.surplusStartReady(this.status.surplusW),
+      wakeSuppressed: this.wakeSuppressed,
+      wakeCooldownMs: config.tesla.wakeCooldownMs,
     });
   }
 
@@ -959,7 +1010,7 @@ export class ChargeController extends EventEmitter {
   }
 
   /**
-   * Poll when telemetry has no fresh hint (never wake_up).
+   * Poll when telemetry has no fresh hint; may wake_up after an asleep miss.
    * haveFreshControlState is true only when this call actually got a reading,
    * so later ticks don't keep commanding off the cached snapshot.
    */
@@ -992,17 +1043,77 @@ export class ChargeController extends EventEmitter {
       this.suppressWake = false;
       this.status.teslaWait = "none";
       this.status.nextTeslaAttemptAt = null;
+      this.noteWakeTerminalState(polled);
       this.persistHolds();
       return polled;
     }
 
-    this.vehicleDataPaused = true;
-    this.persistHolds();
     this.suppressWake = false;
     this.haveFreshControlState = false;
+
+    const now = Date.now();
+    if (
+      shouldWakeAfterAsleepMiss({
+        now,
+        solarEnabled: this.status.override.enabled,
+        quietHours: this.isWithinQuietHours(now),
+        budgetBlocked: this.budgetHoldActive(),
+        rateLimitedUntil: this.rateLimitedUntil,
+        authPausedUntil: this.authPausedUntil,
+        suppressWake: this.suppressWake,
+        wakeSuppressed: this.wakeSuppressed,
+        surplusStartReady: this.surplusStartReady(this.status.surplusW),
+        lastWakeAttemptAt: this.lastWakeAttemptAt,
+        wakeCooldownMs: config.tesla.wakeCooldownMs,
+        vehicleDataPaused: this.vehicleDataPaused,
+      })
+    ) {
+      await this.attemptWakeAndPoll();
+    }
+
     const followUp = this.recoveryPlan(Date.now(), false);
     this.publishTeslaWait(followUp);
     return this.lastPolledVehicle;
+  }
+
+  private noteWakeTerminalState(vehicle: VehicleChargeState): void {
+    if (!vehicle.pluggedIn || vehicle.chargingState === "Complete") {
+      this.wakeSuppressed = true;
+    }
+  }
+
+  private async attemptWakeAndPoll(): Promise<void> {
+    if (!this.armPaidCall()) {
+      this.publishBlockStatus();
+      return;
+    }
+    this.lastWakeAttemptAt = Date.now();
+    this.status.teslaWait = "waking";
+    this.status.nextTeslaAttemptAt = new Date(this.lastWakeAttemptAt + config.tesla.wakeCooldownMs);
+    try {
+      await this.tesla.wakeUp();
+    } catch (err) {
+      this.observeTeslaError("wake_up", err);
+      this.persistHolds();
+      return;
+    }
+
+    if (!this.armPaidCall()) {
+      this.publishBlockStatus();
+      this.persistHolds();
+      return;
+    }
+
+    const afterWake = await this.pollDirect("post_wake");
+    if (afterWake) {
+      this.haveFreshControlState = true;
+      this.vehicleDataPaused = false;
+      this.consecutiveFailures = 0;
+      this.status.teslaWait = "none";
+      this.status.nextTeslaAttemptAt = null;
+      this.noteWakeTerminalState(afterWake);
+    }
+    this.persistHolds();
   }
 
   /**
@@ -1133,17 +1244,21 @@ export class ChargeController extends EventEmitter {
       if (this.chargeStartConfirmPending) this.chargeStartConfirmAttempts += 1;
       if (err instanceof TeslaApiError && classifyTeslaBlock(err.status, err.message)) {
         this.observeTeslaError("vehicle_data", err);
-        if (this.chargeStartConfirmPending && (err.status === 408 || isVehicleDataUnreachable(err))) {
+        if (this.chargeStartConfirmPending && isVehicleDataAsleep(err)) {
           this.clearChargeStartConfirm("asleep");
         }
         return null;
       }
 
-      if (this.chargeStartConfirmPending && isVehicleDataUnreachable(err)) {
+      if (this.chargeStartConfirmPending && isVehicleDataAsleep(err)) {
         this.clearChargeStartConfirm("asleep");
       }
       if (!(err instanceof TeslaApiError && classifyTeslaBlock(err.status, err.message))) {
-        this.vehicleDataPaused = true;
+        if (shouldPauseVehicleDataAfterError(err)) {
+          this.vehicleDataPaused = true;
+        } else {
+          this.vehicleDataPaused = false;
+        }
         this.persistHolds();
       }
       log.warn({ err: String(err) }, "Vehicle unreachable this cycle");
@@ -1194,6 +1309,13 @@ export class ChargeController extends EventEmitter {
     }
 
     if (!vehicle) {
+      // Count stable surplus even without a live read so asleep wake logic
+      // can engage using the same start threshold as charge_start.
+      if (surplusW >= config.minSurplusStartW) {
+        this.aboveStartThresholdCount += 1;
+      } else {
+        this.aboveStartThresholdCount = 0;
+      }
       // No live car reading. Do not start or raise amps off a stale
       // snapshot — that billed thousands of commands. Do stop if the last
       // reading was Charging and surplus cannot hold the minimum rate, so
