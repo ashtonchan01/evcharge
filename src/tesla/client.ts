@@ -4,7 +4,7 @@ import https from "node:https";
 import { chargeLimitCommandBody } from "../chargeLimit.js";
 import { config } from "../config.js";
 import { logger } from "../util/logger.js";
-import { teslaCommandFailureReason } from "./commandResult.js";
+import { evaluateTeslaCommandResult, teslaCommandFailureReason } from "./commandResult.js";
 import { vehicleLabel } from "../vehicleLabel.js";
 import { describeTeslaHttpBody, resolveFleetAuthUrl } from "./authUrl.js";
 
@@ -286,19 +286,34 @@ export class TeslaFleetClient {
     };
   }
 
+  private assertCommandAccepted(commandName: string, parsed: unknown): void {
+    const outcome = evaluateTeslaCommandResult(commandName, parsed);
+    if (outcome.accepted) {
+      if (outcome.idempotentReason) {
+        log.info({ command: commandName, reason: outcome.idempotentReason }, "Tesla command already satisfied");
+      }
+      return;
+    }
+    log.warn({ command: commandName, failure: outcome.failure }, "Tesla rejected vehicle command");
+    throw new TeslaApiError(outcome.failure, 200);
+  }
+
   async startCharging(): Promise<void> {
     log.info("Sending charge_start");
-    await this.command("charge_start");
+    const parsed = await this.command("charge_start");
+    this.assertCommandAccepted("charge_start", parsed);
   }
 
   async stopCharging(): Promise<void> {
     log.info("Sending charge_stop");
-    await this.command("charge_stop");
+    const parsed = await this.command("charge_stop");
+    this.assertCommandAccepted("charge_stop", parsed);
   }
 
   async setChargeAmps(amps: number): Promise<void> {
     log.info({ amps }, "Sending set_charging_amps");
-    await this.command("set_charging_amps", { charging_amps: Math.round(amps) });
+    const parsed = await this.command("set_charging_amps", { charging_amps: Math.round(amps) });
+    this.assertCommandAccepted("set_charging_amps", parsed);
   }
 
   async setChargeLimit(percent: number): Promise<void> {
