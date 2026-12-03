@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
 import { chargeLimitCommandBody, parseChargeLimitPercent } from "../src/chargeLimit.ts";
-import { teslaCommandFailureReason } from "../src/tesla/commandResult.ts";
+import { evaluateTeslaCommandResult, teslaCommandFailureReason } from "../src/tesla/commandResult.ts";
 
 process.env.GOODWE_SEMS_ACCOUNT ??= "test-account";
 process.env.GOODWE_SEMS_PASSWORD ??= "test-password";
@@ -71,6 +71,15 @@ describe("teslaCommandFailureReason", () => {
   it("does not invent a failure when the body has no result flag", () => {
     assert.equal(teslaCommandFailureReason("set_charge_limit", {}), null);
     assert.equal(teslaCommandFailureReason("set_charge_limit", null), null);
+  });
+});
+
+describe("evaluateTeslaCommandResult charge commands", () => {
+  it("does not treat set_charge_limit idempotent reasons as charge command success", () => {
+    const outcome = evaluateTeslaCommandResult("charge_stop", {
+      response: { result: false, reason: "already_set" },
+    });
+    assert.equal(outcome.accepted, false);
   });
 });
 

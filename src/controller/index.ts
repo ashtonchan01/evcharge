@@ -134,6 +134,10 @@ export class ChargeController extends EventEmitter {
   private lastStartAttemptSucceeded = true;
   private lastStopAttemptSucceeded = true;
   private lastAmpAttemptSucceeded = true;
+  /** Bounded charge_stop attempts while the charging switch is Off. */
+  private static readonly OFF_CHARGE_STOP_FAILURE_CAP = 3;
+  private offChargeStopFailures = 0;
+  private offChargeStopLastError: string | null = null;
   private lastCommandedAmps: number | null = null;
   /**
    * charge_start was accepted but vehicle_data / telemetry has not yet
@@ -377,6 +381,8 @@ export class ChargeController extends EventEmitter {
       this.sessionCredit = false;
       this.sessionProbePending = false;
       this.explicitSession = true;
+      this.offChargeStopFailures = 0;
+      this.offChargeStopLastError = null;
       this.status.decision = "idle";
       this.status.targetAmps = null;
     }
@@ -528,7 +534,7 @@ export class ChargeController extends EventEmitter {
 
       if (this.skipVehicleControl()) {
         // Last known car state stays on screen. Solar watts above still move.
-        if (this.explicitSession && !this.status.override.enabled) {
+        if (!this.status.override.enabled) {
           await this.holdChargeOff(this.status.vehicle ?? this.lastPolledVehicle);
         } else {
           this.status.decision = "idle";
@@ -1464,7 +1470,27 @@ export class ChargeController extends EventEmitter {
     this.status.targetAmps = null;
     this.aboveStartThresholdCount = 0;
     const charging = known?.chargingState === "Charging" || known?.chargingState === "Starting";
-    if (!charging) return;
+    if (!charging) {
+      this.offChargeStopFailures = 0;
+      this.offChargeStopLastError = null;
+      return;
+    }
+    if (this.offChargeStopFailures >= ChargeController.OFF_CHARGE_STOP_FAILURE_CAP) {
+      if (this.offChargeStopLastError) this.status.lastError = this.offChargeStopLastError;
+      this.status.statusNote = "Stop did not reach the car";
+      return;
+    }
+    if (
+      !this.lastStopAttemptSucceeded &&
+      this.lastStopCommandAt > 0 &&
+      Date.now() - this.lastStopCommandAt < config.tesla.commandFailureBackoffMs
+    ) {
+      if (this.offChargeStopLastError) this.status.lastError = this.offChargeStopLastError;
+      const retryAt = this.lastStopCommandAt + config.tesla.commandFailureBackoffMs;
+      const leftSec = Math.max(1, Math.ceil((retryAt - Date.now()) / 1000));
+      this.status.statusNote = `Stop retry pending · next attempt in ${leftSec}s`;
+      return;
+    }
     const stopped = await this.sendStop();
     if (stopped === "blocked") {
       this.publishBlockStatus();
@@ -1472,9 +1498,15 @@ export class ChargeController extends EventEmitter {
     }
     if (stopped === "held") this.status.statusNote = this.holdNote("Stop already sent", this.lastStopCommandAt);
     else if (stopped === "sent") {
+      this.offChargeStopFailures = 0;
+      this.offChargeStopLastError = null;
       this.status.statusNote = "Charging stopped";
       this.markChargingStopped();
-    } else this.status.statusNote = "Stop did not reach the car";
+    } else {
+      this.offChargeStopFailures += 1;
+      if (this.status.lastError) this.offChargeStopLastError = this.status.lastError;
+      this.status.statusNote = "Stop did not reach the car";
+    }
   }
 
   private markChargingStopped(): void {
