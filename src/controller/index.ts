@@ -20,6 +20,8 @@ import {
   shouldPauseVehicleDataAfterError,
   shouldSkipVehicleDataPoll,
   shouldWakeAfterAsleepMiss,
+  carAvailableSurplusW,
+  surplusAllowsVehicleDataPoll,
   startStopSendGapOpen,
   surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
@@ -574,7 +576,8 @@ export class ChargeController extends EventEmitter {
       this.status.teslaWait === "rate_limited" ||
       this.status.teslaWait === "budget" ||
       this.status.teslaWait === "auth" ||
-      this.status.teslaWait === "quiet_hours"
+      this.status.teslaWait === "quiet_hours" ||
+      this.status.teslaWait === "low_solar"
     ) {
       return;
     }
@@ -642,6 +645,7 @@ export class ChargeController extends EventEmitter {
         now,
         solarEnabled: this.status.override.enabled,
         quietHours: this.isWithinQuietHours(now),
+        surplusPollReady: this.surplusPollReady(),
         budgetBlocked: this.budgetHoldActive(),
         rateLimitedUntil: this.rateLimitedUntil,
         authPausedUntil: this.authPausedUntil,
@@ -661,11 +665,16 @@ export class ChargeController extends EventEmitter {
       }
     }
 
-    if (plan.wait === "rate_limited" || plan.wait === "budget" || plan.wait === "quiet_hours") {
+    if (
+      plan.wait === "rate_limited" ||
+      plan.wait === "budget" ||
+      plan.wait === "quiet_hours" ||
+      plan.wait === "low_solar"
+    ) {
       this.haveFreshControlState = hintFresh && plan.wait !== "rate_limited";
       // Budget hold still shows telemetry, but decide() must not command
       // unless this tick holds the one session credit (armed on the paid call).
-      if (plan.wait !== "budget") this.haveFreshControlState = false;
+      if (plan.wait !== "budget" && plan.wait !== "low_solar") this.haveFreshControlState = false;
       return hintFresh ? this.buildStateFromHint(hint) : this.lastPolledVehicle;
     }
 
@@ -696,7 +705,12 @@ export class ChargeController extends EventEmitter {
         !chargingDataFresh &&
         (this.lastFallbackAttemptAt <= 0 || now - this.lastFallbackAttemptAt >= config.tesla.telemetryRecoveryPollMs);
 
-      if (chargingPollDue && !this.vehicleDataPaused && this.armPaidCall()) {
+      if (
+        chargingPollDue &&
+        !this.vehicleDataPaused &&
+        this.surplusPollReady() &&
+        this.armPaidCall()
+      ) {
         const polled = await this.pollDirect("charging_power_refresh");
         if (Date.now() < this.rateLimitedUntil || Date.now() < this.authPausedUntil) {
           this.haveFreshControlState = false;
@@ -920,6 +934,14 @@ export class ChargeController extends EventEmitter {
     });
   }
 
+  private pollSurplusVehicle(): VehicleChargeState | null {
+    return this.status.vehicle ?? this.lastPolledVehicle;
+  }
+
+  private surplusPollReady(): boolean {
+    return surplusAllowsVehicleDataPoll(this.status.surplusW, config.minPollSurplusW, this.pollSurplusVehicle());
+  }
+
   private recoveryPlan(now: number, telemetryFresh: boolean): RecoveryPlan {
     return planRecovery({
       now,
@@ -942,6 +964,7 @@ export class ChargeController extends EventEmitter {
       suppressWake: this.suppressWake,
       knownAwake: this.recentlyAwake(),
       quietHours: this.isWithinQuietHours(now),
+      surplusPollReady: this.surplusPollReady(),
       budgetUntil: this.budgetUntil,
       vehicleDataPaused: this.vehicleDataPaused,
       surplusStartReady: this.surplusStartReady(this.status.surplusW),
@@ -1063,6 +1086,7 @@ export class ChargeController extends EventEmitter {
         now,
         solarEnabled: this.status.override.enabled,
         quietHours: this.isWithinQuietHours(now),
+        surplusPollReady: this.surplusPollReady(),
         budgetBlocked: this.budgetHoldActive(),
         rateLimitedUntil: this.rateLimitedUntil,
         authPausedUntil: this.authPausedUntil,
@@ -1199,6 +1223,18 @@ export class ChargeController extends EventEmitter {
   }
 
   private async pollDirect(reason: string): Promise<VehicleChargeState | null> {
+    if (!this.surplusPollReady()) {
+      log.debug(
+        {
+          reason,
+          surplusW: this.status.surplusW,
+          minPollSurplusW: config.minPollSurplusW,
+          carAvailableW: carAvailableSurplusW(this.status.surplusW, this.pollSurplusVehicle()),
+        },
+        "vehicle_data skipped — surplus below minimum charge power"
+      );
+      return null;
+    }
     const startedAt = Date.now();
     this.rollVehicleDataDailyCount(startedAt);
     if (this.vehicleDataDailyCapActive()) {

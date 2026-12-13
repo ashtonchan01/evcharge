@@ -25,6 +25,11 @@ const schema = z.object({
   // Missing or stale fleet telemetry does not add a second cycle.
   // A VM .env value overrides this default (the live host has used 2).
   STABLE_CYCLES_TO_STOP: numeric().default("1"),
+  // Optional override for the minimum car-available solar surplus (watts)
+  // required before spending paid Tesla vehicle_data polls. When unset,
+  // defaults to MIN_CHARGE_AMPS * CHARGER_VOLTAGE * CHARGER_PHASES (minimum
+  // charge power — same bar as ampsAvailable).
+  SOLAR_MIN_POLL_SURPLUS_W: numeric().optional(),
 
   GOODWE_SEMS_ACCOUNT: z.string().min(1),
   GOODWE_SEMS_PASSWORD: z.string().min(1),
@@ -173,6 +178,10 @@ function resolveQuietHours(
 
 const quietHours = resolveQuietHours(env.QUIET_HOURS_START, env.QUIET_HOURS_END);
 
+const minPollSurplusW =
+  env.SOLAR_MIN_POLL_SURPLUS_W ??
+  env.MIN_CHARGE_AMPS! * env.CHARGER_VOLTAGE! * env.CHARGER_PHASES!;
+
 export const config = {
   port: env.PORT!,
   logLevel: env.LOG_LEVEL,
@@ -185,6 +194,7 @@ export const config = {
   maxChargeAmps: env.MAX_CHARGE_AMPS!,
   stableCyclesToStart: env.STABLE_CYCLES_TO_START!,
   stableCyclesToStop: env.STABLE_CYCLES_TO_STOP!,
+  minPollSurplusW: minPollSurplusW,
 
   goodwe: {
     account: env.GOODWE_SEMS_ACCOUNT,

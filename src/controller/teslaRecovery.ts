@@ -14,7 +14,42 @@
  * so we probe first and wake only if that probe gets nothing.
  */
 
-export type TeslaWait = "none" | "waking" | "asleep" | "rate_limited" | "budget" | "auth" | "quiet_hours";
+export type TeslaWait =
+  | "none"
+  | "waking"
+  | "asleep"
+  | "rate_limited"
+  | "budget"
+  | "auth"
+  | "quiet_hours"
+  | "low_solar";
+
+/** Watts at the minimum charge rate (same formula as wattsToAmps inverse). */
+export function minChargePowerW(minChargeAmps: number, chargerVoltage: number, chargerPhases: number): number {
+  return minChargeAmps * chargerVoltage * chargerPhases;
+}
+
+/** Watts available to offer the car — same surplus + EV draw as ampsAvailable. */
+export function carAvailableSurplusW(
+  surplusW: number | null | undefined,
+  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null
+): number | null {
+  if (surplusW === null || surplusW === undefined || !Number.isFinite(surplusW)) return null;
+  const evDrawW = vehicle ? Number(vehicle.chargerVoltage) * Number(vehicle.chargerActualCurrent) : 0;
+  if (!Number.isFinite(evDrawW)) return surplusW;
+  return surplusW + evDrawW;
+}
+
+/** True when car-available surplus meets the minimum-charge power bar. */
+export function surplusAllowsVehicleDataPoll(
+  surplusW: number | null | undefined,
+  minPollSurplusW: number,
+  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null
+): boolean {
+  const available = carAvailableSurplusW(surplusW, vehicle);
+  if (available === null) return false;
+  return available >= minPollSurplusW;
+}
 
 export type TeslaBlock = "billing" | "rate_limit" | "auth";
 
@@ -270,6 +305,8 @@ export interface RecoveryPlanInput {
   /** Last snapshot already showed the car online or charging. */
   knownAwake?: boolean;
   quietHours: boolean;
+  /** Car-available surplus (surplusW + EV draw) meets minPollSurplusW. */
+  surplusPollReady: boolean;
   /** When the budget hold ends. 0 if the hold is indefinite (mode forced on). */
   budgetUntil: number;
   /**
@@ -330,6 +367,15 @@ export function planRecovery(input: RecoveryPlanInput): RecoveryPlan {
     };
   }
 
+  if (!input.surplusPollReady) {
+    return {
+      shouldPoll: false,
+      shouldWake: false,
+      wait: "low_solar",
+      nextAttemptAt: null,
+    };
+  }
+
   if (input.vehicleDataPaused && !input.sessionProbePending) {
     return {
       shouldPoll: false,
@@ -360,6 +406,7 @@ export function shouldWakeAfterAsleepMiss(input: {
   now: number;
   solarEnabled: boolean;
   quietHours: boolean;
+  surplusPollReady: boolean;
   budgetBlocked: boolean;
   rateLimitedUntil: number;
   authPausedUntil?: number;
@@ -370,7 +417,7 @@ export function shouldWakeAfterAsleepMiss(input: {
   wakeCooldownMs: number;
   vehicleDataPaused: boolean;
 }): boolean {
-  if (!input.solarEnabled || input.quietHours) return false;
+  if (!input.solarEnabled || input.quietHours || !input.surplusPollReady) return false;
   if (input.rateLimitedUntil > input.now || (input.authPausedUntil ?? 0) > input.now) return false;
   if (input.budgetBlocked) return false;
   if (input.suppressWake || input.wakeSuppressed) return false;
