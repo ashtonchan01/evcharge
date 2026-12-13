@@ -125,7 +125,7 @@ function decisionView(status) {
     return { cls: "idle", label: "Quiet hours", note: "Tesla is left alone overnight" };
   }
   if (status.teslaWait === "low_solar") {
-    return { cls: "idle", label: "Low solar", note: "Skipping Tesla polls until PV is high enough to charge" };
+    return { cls: "idle", label: "Low solar", note: "Skipping Tesla polls until surplus can sustain minimum charge" };
   }
 
   const labels = {

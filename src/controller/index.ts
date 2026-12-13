@@ -20,7 +20,8 @@ import {
   shouldPauseVehicleDataAfterError,
   shouldSkipVehicleDataPoll,
   shouldWakeAfterAsleepMiss,
-  solarProductionAllowsVehicleDataPoll,
+  carAvailableSurplusW,
+  surplusAllowsVehicleDataPoll,
   startStopSendGapOpen,
   surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
@@ -644,7 +645,7 @@ export class ChargeController extends EventEmitter {
         now,
         solarEnabled: this.status.override.enabled,
         quietHours: this.isWithinQuietHours(now),
-        solarProductionReady: this.solarProductionReady(),
+        surplusPollReady: this.surplusPollReady(),
         budgetBlocked: this.budgetHoldActive(),
         rateLimitedUntil: this.rateLimitedUntil,
         authPausedUntil: this.authPausedUntil,
@@ -707,7 +708,7 @@ export class ChargeController extends EventEmitter {
       if (
         chargingPollDue &&
         !this.vehicleDataPaused &&
-        this.solarProductionReady() &&
+        this.surplusPollReady() &&
         this.armPaidCall()
       ) {
         const polled = await this.pollDirect("charging_power_refresh");
@@ -933,8 +934,12 @@ export class ChargeController extends EventEmitter {
     });
   }
 
-  private solarProductionReady(): boolean {
-    return solarProductionAllowsVehicleDataPoll(this.status.solar?.pvPowerW, config.minPollPvW);
+  private pollSurplusVehicle(): VehicleChargeState | null {
+    return this.status.vehicle ?? this.lastPolledVehicle;
+  }
+
+  private surplusPollReady(): boolean {
+    return surplusAllowsVehicleDataPoll(this.status.surplusW, config.minPollSurplusW, this.pollSurplusVehicle());
   }
 
   private recoveryPlan(now: number, telemetryFresh: boolean): RecoveryPlan {
@@ -959,7 +964,7 @@ export class ChargeController extends EventEmitter {
       suppressWake: this.suppressWake,
       knownAwake: this.recentlyAwake(),
       quietHours: this.isWithinQuietHours(now),
-      solarProductionReady: this.solarProductionReady(),
+      surplusPollReady: this.surplusPollReady(),
       budgetUntil: this.budgetUntil,
       vehicleDataPaused: this.vehicleDataPaused,
       surplusStartReady: this.surplusStartReady(this.status.surplusW),
@@ -1081,7 +1086,7 @@ export class ChargeController extends EventEmitter {
         now,
         solarEnabled: this.status.override.enabled,
         quietHours: this.isWithinQuietHours(now),
-        solarProductionReady: this.solarProductionReady(),
+        surplusPollReady: this.surplusPollReady(),
         budgetBlocked: this.budgetHoldActive(),
         rateLimitedUntil: this.rateLimitedUntil,
         authPausedUntil: this.authPausedUntil,
@@ -1218,8 +1223,16 @@ export class ChargeController extends EventEmitter {
   }
 
   private async pollDirect(reason: string): Promise<VehicleChargeState | null> {
-    if (!this.solarProductionReady()) {
-      log.debug({ reason, pvPowerW: this.status.solar?.pvPowerW, minPollPvW: config.minPollPvW }, "vehicle_data skipped — low solar");
+    if (!this.surplusPollReady()) {
+      log.debug(
+        {
+          reason,
+          surplusW: this.status.surplusW,
+          minPollSurplusW: config.minPollSurplusW,
+          carAvailableW: carAvailableSurplusW(this.status.surplusW, this.pollSurplusVehicle()),
+        },
+        "vehicle_data skipped — surplus below minimum charge power"
+      );
       return null;
     }
     const startedAt = Date.now();

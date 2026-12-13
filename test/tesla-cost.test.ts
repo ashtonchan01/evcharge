@@ -32,7 +32,8 @@ import {
   shouldPauseVehicleDataAfterError,
   shouldSkipVehicleDataPoll,
   shouldWakeAfterAsleepMiss,
-  solarProductionAllowsVehicleDataPoll,
+  carAvailableSurplusW,
+  surplusAllowsVehicleDataPoll,
   surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
   vehicleDataDayKey,
@@ -146,7 +147,7 @@ describe("planRecovery", () => {
     budgetBlocked: false,
     sessionProbePending: false,
     quietHours: false,
-    solarProductionReady: true,
+    surplusPollReady: true,
     budgetUntil: 0,
     vehicleDataPaused: false,
   };
@@ -218,14 +219,14 @@ describe("planRecovery", () => {
     assert.equal(budget.wait, "budget");
   });
 
-  it("does not poll or wake when GoodWe production is below the minimum charge power", () => {
-    const low = planRecovery({ ...base, solarProductionReady: false, lastFallbackAttemptAt: base.now - FIVE_MIN });
+  it("does not poll or wake when car-available surplus is below the minimum charge power", () => {
+    const low = planRecovery({ ...base, surplusPollReady: false, lastFallbackAttemptAt: base.now - FIVE_MIN });
     assert.equal(low.shouldPoll, false);
     assert.equal(low.shouldWake, false);
     assert.equal(low.wait, "low_solar");
     const probe = planRecovery({
       ...base,
-      solarProductionReady: false,
+      surplusPollReady: false,
       sessionProbePending: true,
       lastFallbackAttemptAt: base.now - FIVE_MIN,
     });
@@ -234,24 +235,34 @@ describe("planRecovery", () => {
   });
 });
 
-describe("solar production vehicle_data gate", () => {
-  it("derives default min PV from min charge amps and line voltage", () => {
+describe("surplus vehicle_data gate", () => {
+  it("derives default min surplus from min charge amps and line voltage", () => {
     assert.equal(minChargePowerW(5, 240, 1), 1200);
     assert.equal(minChargePowerW(5, 230, 3), 3450);
   });
 
-  it("allows polls at or above the threshold only", () => {
-    assert.equal(solarProductionAllowsVehicleDataPoll(1200, 1200), true);
-    assert.equal(solarProductionAllowsVehicleDataPoll(1199, 1200), false);
-    assert.equal(solarProductionAllowsVehicleDataPoll(0, 1200), false);
-    assert.equal(solarProductionAllowsVehicleDataPoll(null, 1200), false);
+  it("uses surplus plus EV draw, matching ampsAvailable", () => {
+    const vehicle = { chargerVoltage: 240, chargerActualCurrent: 12 };
+    assert.equal(carAvailableSurplusW(800, vehicle), 800 + 2880);
+    assert.equal(carAvailableSurplusW(-3200, vehicle), -320);
+    assert.equal(carAvailableSurplusW(800, null), 800);
   });
 
-  it("skips recovery polls below the threshold and resumes when PV rises", async () => {
+  it("allows polls when car-available surplus meets the threshold", () => {
+    assert.equal(surplusAllowsVehicleDataPoll(1200, 1200), true);
+    assert.equal(surplusAllowsVehicleDataPoll(1199, 1200), false);
+    assert.equal(surplusAllowsVehicleDataPoll(800, 1200, { chargerVoltage: 240, chargerActualCurrent: 5 }), true);
+    assert.equal(surplusAllowsVehicleDataPoll(null, 1200), false);
+  });
+
+  it("skips recovery polls below surplus threshold and resumes when surplus rises", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
     const { config } = await import("../src/config.ts");
-    assert.equal(config.minPollPvW, minChargePowerW(config.minChargeAmps, config.chargerVoltage, config.chargerPhases));
+    assert.equal(
+      config.minPollSurplusW,
+      minChargePowerW(config.minChargeAmps, config.chargerVoltage, config.chargerPhases)
+    );
 
     let pvPowerW = 800;
     const polls: number[] = [];
@@ -313,10 +324,70 @@ describe("solar production vehicle_data gate", () => {
 
     stops.length = 0;
     polls.length = 0;
-    pvPowerW = 5000;
+    pvPowerW = 5300;
     internal.lastPolledVehicle = { ...charging, chargingState: "Stopped", chargerActualCurrent: 0 };
     await internal.tick();
-    assert.equal(polls.length, 1, "poll resumes once PV is high enough");
+    assert.equal(polls.length, 1, "poll resumes once car-available surplus is high enough");
+    assert.notEqual(controller.getStatus().teslaWait, "low_solar");
+  });
+
+  it("still allows polls while charging when EV draw makes car-available surplus sufficient", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+
+    const polls: number[] = [];
+    const goodwe = {
+      async getSnapshot() {
+        // Net surplus 800 W — below 1200 — but 5 A draw adds 1200 W for the car.
+        return {
+          timestamp: new Date(),
+          pvPowerW: 4800,
+          loadPowerW: 4000,
+          gridPowerW: 800,
+          batteryPowerW: 0,
+          batterySoc: null,
+        };
+      },
+    };
+    const charging = {
+      chargingState: "Charging",
+      chargeAmps: 5,
+      chargeLimitSoc: 80,
+      batteryLevel: 50,
+      chargerVoltage: 240,
+      chargerActualCurrent: 5,
+      pluggedIn: true,
+      timestamp: new Date(),
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJ3TESTVIN000001",
+      setVehicleTag() {},
+      async getChargeState() {
+        polls.push(Date.now());
+        return charging;
+      },
+      async wakeUp() {},
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      status: { override: { enabled: boolean } };
+      lastPolledVehicle: typeof charging | null;
+      lastFallbackAttemptAt: number;
+      consecutiveFailures: number;
+    };
+    internal.status.override.enabled = true;
+    internal.lastPolledVehicle = charging;
+    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
+    internal.consecutiveFailures = 0;
+
+    await internal.tick();
+    assert.equal(polls.length, 1, "poll allowed because surplusW + EV draw meets min charge power");
     assert.notEqual(controller.getStatus().teslaWait, "low_solar");
   });
 });
@@ -1188,7 +1259,7 @@ describe("asleep wake with solar surplus", () => {
     const base = {
       now: 1_000_000,
       quietHours: false,
-      solarProductionReady: true,
+      surplusPollReady: true,
       budgetBlocked: false,
       rateLimitedUntil: 0,
       suppressWake: false,
@@ -1209,7 +1280,7 @@ describe("asleep wake with solar surplus", () => {
       shouldWakeAfterAsleepMiss({
         ...base,
         solarEnabled: true,
-        solarProductionReady: false,
+        surplusPollReady: false,
         surplusStartReady: true,
       }),
       false
@@ -1240,7 +1311,7 @@ describe("asleep wake with solar surplus", () => {
       now: 1_000_000,
       solarEnabled: true,
       quietHours: false,
-      solarProductionReady: true,
+      surplusPollReady: true,
       budgetBlocked: false,
       rateLimitedUntil: 0,
       suppressWake: false,
