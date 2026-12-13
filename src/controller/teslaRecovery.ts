@@ -14,7 +14,29 @@
  * so we probe first and wake only if that probe gets nothing.
  */
 
-export type TeslaWait = "none" | "waking" | "asleep" | "rate_limited" | "budget" | "auth" | "quiet_hours";
+export type TeslaWait =
+  | "none"
+  | "waking"
+  | "asleep"
+  | "rate_limited"
+  | "budget"
+  | "auth"
+  | "quiet_hours"
+  | "low_solar";
+
+/** Watts at the minimum charge rate (same formula as wattsToAmps inverse). */
+export function minChargePowerW(minChargeAmps: number, chargerVoltage: number, chargerPhases: number): number {
+  return minChargeAmps * chargerVoltage * chargerPhases;
+}
+
+/** True when the latest GoodWe PV reading is high enough to justify vehicle_data. */
+export function solarProductionAllowsVehicleDataPoll(
+  pvPowerW: number | null | undefined,
+  minPollPvW: number
+): boolean {
+  if (pvPowerW === null || pvPowerW === undefined || !Number.isFinite(pvPowerW)) return false;
+  return pvPowerW >= minPollPvW;
+}
 
 export type TeslaBlock = "billing" | "rate_limit" | "auth";
 
@@ -270,6 +292,8 @@ export interface RecoveryPlanInput {
   /** Last snapshot already showed the car online or charging. */
   knownAwake?: boolean;
   quietHours: boolean;
+  /** Latest GoodWe PV (W) meets minPollPvW — no vehicle_data while production is below minimum charge power. */
+  solarProductionReady: boolean;
   /** When the budget hold ends. 0 if the hold is indefinite (mode forced on). */
   budgetUntil: number;
   /**
@@ -330,6 +354,15 @@ export function planRecovery(input: RecoveryPlanInput): RecoveryPlan {
     };
   }
 
+  if (!input.solarProductionReady) {
+    return {
+      shouldPoll: false,
+      shouldWake: false,
+      wait: "low_solar",
+      nextAttemptAt: null,
+    };
+  }
+
   if (input.vehicleDataPaused && !input.sessionProbePending) {
     return {
       shouldPoll: false,
@@ -360,6 +393,7 @@ export function shouldWakeAfterAsleepMiss(input: {
   now: number;
   solarEnabled: boolean;
   quietHours: boolean;
+  solarProductionReady: boolean;
   budgetBlocked: boolean;
   rateLimitedUntil: number;
   authPausedUntil?: number;
@@ -370,7 +404,7 @@ export function shouldWakeAfterAsleepMiss(input: {
   wakeCooldownMs: number;
   vehicleDataPaused: boolean;
 }): boolean {
-  if (!input.solarEnabled || input.quietHours) return false;
+  if (!input.solarEnabled || input.quietHours || !input.solarProductionReady) return false;
   if (input.rateLimitedUntil > input.now || (input.authPausedUntil ?? 0) > input.now) return false;
   if (input.budgetBlocked) return false;
   if (input.suppressWake || input.wakeSuppressed) return false;
