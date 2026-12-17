@@ -22,7 +22,14 @@ import {
   chargeSnapshotIsAwake,
   chargeStartConfirmCapReached,
   chargeStartConfirmShouldPoll,
+  chargingSessionActive,
   classifyTeslaBlock,
+  controlStateFreshForSession,
+  DEFAULT_PLUG_IN_BURST_MAX_MS,
+  plugInBurstAmpGapBypass,
+  plugInBurstCapReached,
+  plugInBurstComplete,
+  plugInBurstShouldPoll,
   commandGapElapsed,
   dailyVehicleDataCapReached,
   isVehicleDataAsleep,
@@ -542,12 +549,16 @@ describe("charge command dedup and cooldowns", () => {
       sendStop(): Promise<string>;
       sendAmps(target: number, reported: number): Promise<string>;
       chargeStartConfirmPending: boolean;
+      plugInBurstActive: boolean;
+      lastObservedPluggedIn: boolean | null;
       lastAmpAcceptedAt: number;
     };
 
     controller.setEnabled(true, "test");
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(polls.length, 1, "enabling solar polls once");
+    internal.lastObservedPluggedIn = true;
+    internal.plugInBurstActive = false;
     await internal.tick();
     assert.equal(polls.length, 1, "the next tick must not poll inside the recovery gap");
     assert.equal(wakes.length, 0, "never wake_up after a failed vehicle_data");
@@ -573,10 +584,13 @@ describe("charge command dedup and cooldowns", () => {
     assert.equal(await internal.sendAmps(5, 5), "unchanged");
     assert.equal(await internal.sendAmps(12, 5), "sent");
     assert.equal(await internal.sendAmps(12, 5), "held");
-    assert.equal(await internal.sendAmps(14, 5), "held");
+    assert.equal(await internal.sendAmps(14, 5), "sent", "burst bypasses amp gap for surplus changes");
+    internal.plugInBurstActive = false;
+    assert.equal(await internal.sendAmps(14, 5), "held", "normal amp gap applies outside burst");
     internal.lastAmpAcceptedAt = Date.now() - AMP_CHANGE_GAP - 1_000;
+    internal.lastAmpCommandAt = Date.now() - FIVE_MIN - 1_000;
     assert.equal(await internal.sendAmps(14, 5), "sent");
-    assert.deepEqual(amps, [12, 14]);
+    assert.deepEqual(amps, [12, 14, 14]);
 
     assert.equal(await internal.sendStop(), "sent");
     assert.equal(await internal.sendStop(), "held");
@@ -621,6 +635,52 @@ describe("vehicle_data budget helpers", () => {
     assert.equal(chargeStartConfirmShouldPoll({ ...base, lastFallbackAttemptAt: base.now - 1_000 }), false);
     assert.equal(chargeStartConfirmCapReached({ ...base, attempts: 4 }), true);
     assert.equal(chargeStartConfirmCapReached({ ...base, now: base.firstAttemptAt + 121_000 }), true);
+    assert.equal(
+      chargeStartConfirmShouldPoll({ ...base, burstPollIntervalMs: 30_000, lastFallbackAttemptAt: base.now - 31_000 }),
+      true
+    );
+    assert.equal(
+      chargeStartConfirmShouldPoll({ ...base, burstPollIntervalMs: 30_000, lastFallbackAttemptAt: base.now - 1_000 }),
+      false
+    );
+  });
+
+  it("plug-in burst polls on the solar cycle and stops on Charging or timeout", () => {
+    const now = 1_000_000;
+    const burstBase = {
+      now,
+      active: true,
+      startedAt: now - 60_000,
+      lastFallbackAttemptAt: now - 31_000,
+      pollIntervalMs: 30_000,
+      maxDurationMs: DEFAULT_PLUG_IN_BURST_MAX_MS,
+    };
+    assert.equal(plugInBurstShouldPoll(burstBase), true);
+    assert.equal(plugInBurstShouldPoll({ ...burstBase, lastFallbackAttemptAt: now - 5_000 }), false);
+    assert.equal(plugInBurstCapReached({ ...burstBase, startedAt: now - DEFAULT_PLUG_IN_BURST_MAX_MS - 1 }), true);
+    assert.equal(plugInBurstComplete("Charging"), true);
+    assert.equal(plugInBurstComplete("Starting"), false);
+    assert.equal(chargingSessionActive("Starting"), true);
+    assert.equal(controlStateFreshForSession({ chargingState: "Starting" }), true);
+    assert.equal(controlStateFreshForSession({ chargingState: "Stopped" }), false);
+    assert.equal(
+      plugInBurstAmpGapBypass({
+        plugInBurstActive: true,
+        targetAmps: 5,
+        lastCommandedAmps: 5,
+        minChargeAmps: 5,
+      }),
+      true
+    );
+    assert.equal(
+      plugInBurstAmpGapBypass({
+        plugInBurstActive: false,
+        targetAmps: 5,
+        lastCommandedAmps: 5,
+        minChargeAmps: 5,
+      }),
+      false
+    );
   });
 
   it("skips polls when telemetry or last snapshot is unplugged", () => {
@@ -670,6 +730,229 @@ describe("vehicle_data budget helpers", () => {
       ),
       false
     );
+  });
+});
+
+describe("plug-in burst charging", () => {
+  it("starts at solar target amps, not minChargeAmps", async () => {
+    useFreshHoldsFile();
+    const { saveActiveVehicleTag } = await import("../src/controller/chargeSettings.ts");
+    saveActiveVehicleTag("5YJXDCE25JF080915");
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+
+    const amps: number[] = [];
+    let solarTick = 0;
+    const goodwe = {
+      async getSnapshot() {
+        solarTick += 1;
+        return {
+          timestamp: new Date(),
+          pvPowerW: 5000 + solarTick * 10,
+          loadPowerW: 1500,
+          gridPowerW: -3500,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const stopped = {
+      chargingState: "Stopped",
+      chargeAmps: 5,
+      chargeLimitSoc: 90,
+      batteryLevel: 70,
+      chargerVoltage: 0,
+      chargerActualCurrent: 0,
+      pluggedIn: true,
+      timestamp: new Date(),
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJXDCE25JF080915",
+      setVehicleTag() {},
+      async getChargeState() {
+        return { ...stopped, timestamp: new Date() };
+      },
+      async wakeUp() {},
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps(value: number) {
+        amps.push(value);
+      },
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      aboveStartThresholdCount: number;
+      sessionProbePending: boolean;
+      plugInBurstActive: boolean;
+      haveFreshControlState: boolean;
+    };
+
+    controller.setEnabled(true, "test");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    internal.sessionProbePending = false;
+    for (let i = 0; i < config.stableCyclesToStart; i += 1) {
+      await internal.tick();
+    }
+
+    const expected = Math.floor(3500 / (config.chargerVoltage * config.chargerPhases));
+    assert.ok(amps.length >= 1, `decision=${controller.getStatus().decision}`);
+    assert.equal(amps[0], expected);
+    assert.equal(controller.getStatus().targetAmps, expected);
+    assert.equal(internal.plugInBurstActive, true);
+  });
+
+  it("ends burst on Charging and keeps vehicle_data off the recovery gap until timeout", async () => {
+    useFreshHoldsFile();
+    const { saveActiveVehicleTag } = await import("../src/controller/chargeSettings.ts");
+    saveActiveVehicleTag("5YJXDCE25JF080915");
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+
+    let polls = 0;
+    let phase: "starting" | "charging" = "starting";
+    const goodwe = {
+      async getSnapshot() {
+        return {
+          timestamp: new Date(),
+          pvPowerW: 5000,
+          loadPowerW: 400,
+          gridPowerW: -4600,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJXDCE25JF080915",
+      setVehicleTag() {},
+      async getChargeState() {
+        polls += 1;
+        return {
+          chargingState: phase === "charging" ? "Charging" : "Starting",
+          chargeAmps: 14,
+          chargeLimitSoc: 90,
+          batteryLevel: 70,
+          chargerVoltage: 243,
+          chargerActualCurrent: phase === "charging" ? 14 : 0,
+          pluggedIn: true,
+          timestamp: new Date(),
+        };
+      },
+      async wakeUp() {},
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      plugInBurstActive: boolean;
+      lastFallbackAttemptAt: number;
+      markChargingStarting(): void;
+    };
+
+    controller.setEnabled(true, "test");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const pollsAfterEnable = polls;
+    internal.markChargingStarting();
+    internal.lastFallbackAttemptAt = Date.now() - config.pollIntervalMs - 1_000;
+    await internal.tick();
+    assert.ok(polls > pollsAfterEnable, "burst polls on the solar cadence");
+    assert.equal(internal.plugInBurstActive, true);
+
+    phase = "charging";
+    const pollsBeforeCharge = polls;
+    internal.lastFallbackAttemptAt = Date.now() - config.pollIntervalMs - 1_000;
+    await internal.tick();
+    assert.equal(polls - pollsBeforeCharge, 1);
+    assert.equal(internal.plugInBurstActive, false);
+    assert.equal(controller.getStatus().vehicle?.chargingState, "Charging");
+  });
+
+  it("keeps amp control live while state is Starting", async () => {
+    useFreshHoldsFile();
+    const { saveActiveVehicleTag } = await import("../src/controller/chargeSettings.ts");
+    saveActiveVehicleTag("5YJXDCE25JF080915");
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+
+    const amps: number[] = [];
+    const starting = {
+      chargingState: "Starting",
+      chargeAmps: 5,
+      chargeLimitSoc: 90,
+      batteryLevel: 70,
+      chargerVoltage: 0,
+      chargerActualCurrent: 0,
+      pluggedIn: true,
+      timestamp: new Date(),
+    };
+    const goodwe = {
+      async getSnapshot() {
+        return {
+          timestamp: new Date(),
+          pvPowerW: 5200,
+          loadPowerW: 400,
+          gridPowerW: -4800,
+          batteryPowerW: 0,
+          batterySoc: 0,
+        };
+      },
+    };
+    const tesla = {
+      getVehicleTag: () => "5YJXDCE25JF080915",
+      setVehicleTag() {},
+      async getChargeState() {
+        return { ...starting, timestamp: new Date() };
+      },
+      async wakeUp() {},
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps(value: number) {
+        amps.push(value);
+      },
+    };
+
+    const controller = new ChargeController(goodwe as never, tesla as never, null);
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      markChargingStarting(): void;
+      plugInBurstActive: boolean;
+      haveFreshControlState: boolean;
+      lastPolledVehicle: {
+        chargingState: string;
+        chargeAmps: number;
+        chargeLimitSoc: number;
+        batteryLevel: number;
+        chargerVoltage: number;
+        chargerActualCurrent: number;
+        pluggedIn: boolean;
+        timestamp: Date;
+      };
+    };
+
+    internal.lastPolledVehicle = {
+      chargingState: "Stopped",
+      chargeAmps: 5,
+      chargeLimitSoc: 90,
+      batteryLevel: 70,
+      chargerVoltage: 0,
+      chargerActualCurrent: 0,
+      pluggedIn: true,
+      timestamp: new Date(),
+    };
+    controller.setEnabled(true, "test");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    internal.markChargingStarting();
+    assert.equal(internal.haveFreshControlState, true);
+    internal.plugInBurstActive = true;
+    await internal.tick();
+    assert.ok(amps.length >= 1);
+    assert.ok(amps[0] > config.minChargeAmps);
+    assert.equal(controller.getStatus().decision, "charging");
   });
 });
 
@@ -757,9 +1040,9 @@ describe("charge_start confirmation", () => {
     assert.equal(afterStart.decision, "charging");
     assert.equal(internal.chargeStartConfirmPending, true);
 
-    // Next eligible tick (recovery gap) confirms live fields — not every 30s tick.
+    // Next solar tick during plug-in burst confirms live fields.
     internal.sessionProbePending = false;
-    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
+    internal.lastFallbackAttemptAt = Date.now() - config.pollIntervalMs - 1_000;
     await internal.tick();
     const confirmed = controller.getStatus();
     assert.equal(confirmed.vehicle?.chargingState, "Charging");

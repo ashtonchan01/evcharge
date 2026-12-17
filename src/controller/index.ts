@@ -11,7 +11,13 @@ import {
   chargeSnapshotIsAwake,
   chargeStartConfirmCapReached,
   chargeStartConfirmShouldPoll,
+  chargingSessionActive,
   classifyTeslaBlock,
+  controlStateFreshForSession,
+  DEFAULT_PLUG_IN_BURST_MAX_MS,
+  plugInBurstCapReached,
+  plugInBurstComplete,
+  plugInBurstShouldPoll,
   dailyVehicleDataCapReached,
   isVehicleDataAsleep,
   isVehicleDataUnreachable,
@@ -150,6 +156,10 @@ export class ChargeController extends EventEmitter {
   private chargeStartConfirmPending = false;
   private chargeStartConfirmAttempts = 0;
   private chargeStartConfirmFirstAt = 0;
+  /** Fast vehicle_data cadence after plug-in / charge_start until Charging or timeout. */
+  private plugInBurstActive = false;
+  private plugInBurstStartedAt = 0;
+  private lastObservedPluggedIn: boolean | null = null;
   private vehicleDataCountToday = 0;
   private vehicleDataCountDayKey = "";
   private dailyVehicleDataCapWarned = false;
@@ -378,6 +388,10 @@ export class ChargeController extends EventEmitter {
         !held &&
         (this.vehicleDataPaused || (!this.telemetryFreshNow() && !this.recentlyAwake()));
       if (this.sessionProbePending) this.clearRecoveryCountdown();
+      const v = this.status.vehicle ?? this.lastPolledVehicle;
+      if (v?.pluggedIn && !this.terminalChargeState(v.chargingState, v.pluggedIn)) {
+        this.beginPlugInBurst("enable_plugged");
+      }
     } else {
       // Off stops the car and keeps it stopped, even when solar is abundant.
       this.sessionCredit = false;
@@ -412,6 +426,9 @@ export class ChargeController extends EventEmitter {
     this.belowStopThresholdCount = 0;
     this.lastPolledVehicle = null;
     this.haveFreshControlState = false;
+    this.plugInBurstActive = false;
+    this.plugInBurstStartedAt = 0;
+    this.lastObservedPluggedIn = null;
     this.consecutiveFailures = 0;
     this.vehicleDataPaused = false;
     this.wakeSuppressed = false;
@@ -733,6 +750,11 @@ export class ChargeController extends EventEmitter {
       return this.buildStateFromHint(hint);
     }
 
+    if (this.plugInBurstActive && !this.paidHoldBlocksPoll()) {
+      const burstResult = await this.pollDuringPlugInBurst(hint, hintFresh, now);
+      if (burstResult !== undefined) return burstResult;
+    }
+
     // After charge_start, do not trust a fresh Stopped hint or the recovery
     // gap — confirm with vehicle_data (or keep the optimistic Starting
     // snapshot) until the car reports Charging.
@@ -780,6 +802,7 @@ export class ChargeController extends EventEmitter {
       recoveryPollMs: config.tesla.telemetryRecoveryPollMs,
       maxAttempts: config.tesla.chargeStartConfirmMaxAttempts,
       maxDurationMs: config.tesla.chargeStartConfirmMaxMs,
+      burstPollIntervalMs: this.plugInBurstActive ? config.pollIntervalMs : undefined,
     };
   }
 
@@ -791,8 +814,182 @@ export class ChargeController extends EventEmitter {
     this.chargeStartConfirmFirstAt = 0;
   }
 
+  private plugInBurstPollInput(now: number) {
+    return {
+      now,
+      active: this.plugInBurstActive,
+      startedAt: this.plugInBurstStartedAt,
+      lastFallbackAttemptAt: this.lastFallbackAttemptAt,
+      pollIntervalMs: config.pollIntervalMs,
+      maxDurationMs: DEFAULT_PLUG_IN_BURST_MAX_MS,
+    };
+  }
+
+  private beginPlugInBurst(reason: string): void {
+    if (!this.status.override.enabled) return;
+    const resetTimer = !this.plugInBurstActive || reason === "plug_in" || reason === "enable_plugged";
+    if (!this.plugInBurstActive) log.info({ reason }, "plug-in burst started");
+    this.plugInBurstActive = true;
+    if (resetTimer) this.plugInBurstStartedAt = Date.now();
+  }
+
+  private endPlugInBurst(reason: string): void {
+    if (!this.plugInBurstActive) return;
+    log.info({ reason }, "plug-in burst finished");
+    this.plugInBurstActive = false;
+    this.plugInBurstStartedAt = 0;
+  }
+
+  private paidHoldBlocksPoll(): boolean {
+    const now = Date.now();
+    return (
+      now < this.rateLimitedUntil ||
+      now < this.authPausedUntil ||
+      budgetBlocksPaidCalls({
+        mode: config.tesla.apiBudgetMode,
+        now,
+        budgetUntil: this.budgetUntil,
+        sessionCredit: this.sessionCredit,
+        sessionBundleOpen: this.sessionBundleOpen,
+      })
+    );
+  }
+
+  private applyFreshControlFromSession(): void {
+    const vehicle = this.status.vehicle ?? this.lastPolledVehicle;
+    if (controlStateFreshForSession(vehicle)) {
+      this.haveFreshControlState = true;
+      return;
+    }
+    if (
+      this.plugInBurstActive &&
+      vehicle?.pluggedIn &&
+      !this.terminalChargeState(vehicle.chargingState, vehicle.pluggedIn)
+    ) {
+      this.haveFreshControlState = true;
+    }
+  }
+
+  /**
+   * Start a bounded fast poll window when the car is plugged but not charging,
+   * or when plug-in is newly observed.
+   */
+  private notePlugInObservation(
+    pluggedIn: boolean,
+    chargingState: string,
+    reason: "hint" | "poll" | "decide"
+  ): void {
+    if (!this.status.override.enabled) return;
+    if (!pluggedIn || this.terminalChargeState(chargingState, pluggedIn)) {
+      this.lastObservedPluggedIn = pluggedIn;
+      if (!pluggedIn) this.endPlugInBurst("unplugged");
+      return;
+    }
+    const newlyPlugged = this.lastObservedPluggedIn === false && pluggedIn;
+    const firstPluggedIdle =
+      this.lastObservedPluggedIn === null && pluggedIn && reason === "decide";
+    this.lastObservedPluggedIn = pluggedIn;
+    const idlePlugged = !chargingSessionActive(chargingState);
+    if ((newlyPlugged && idlePlugged) || (firstPluggedIdle && idlePlugged)) {
+      this.beginPlugInBurst(newlyPlugged ? "plug_in" : "plugged_idle");
+    } else if (chargingState === "Starting" || this.chargeStartConfirmPending) {
+      this.beginPlugInBurst("starting");
+    }
+    if (plugInBurstComplete(chargingState)) this.endPlugInBurst("charging");
+  }
+
   private terminalChargeState(state: string, pluggedIn: boolean): boolean {
     return !pluggedIn || state === "Disconnected" || state === "Complete";
+  }
+
+  /**
+   * vehicle_data every solar tick during plug-in burst (bypass recovery gap).
+   * Returns undefined to fall through to normal resolve paths when idle-waiting.
+   */
+  private async pollDuringPlugInBurst(
+    hint: TelemetryHint | undefined,
+    hintFresh: boolean,
+    now: number
+  ): Promise<VehicleChargeState | null | undefined> {
+    const burst = this.plugInBurstPollInput(now);
+    if (!burst.active) return undefined;
+
+    if (hintFresh && hint) {
+      this.notePlugInObservation(hint.pluggedIn, hint.chargingState, "hint");
+      if (plugInBurstComplete(hint.chargingState)) {
+        this.clearChargeStartConfirm("telemetry_charging");
+        this.haveFreshControlState = true;
+        return this.buildStateFromHint(hint);
+      }
+      if (!hint.pluggedIn || hint.chargingState === "Disconnected") {
+        this.endPlugInBurst("telemetry_unplugged");
+        this.clearChargeStartConfirm("telemetry_unplugged");
+        this.haveFreshControlState = true;
+        return this.buildStateFromHint(hint);
+      }
+    }
+
+    if (plugInBurstCapReached(burst)) {
+      this.endPlugInBurst("timeout");
+      this.applyFreshControlFromSession();
+      return this.lastPolledVehicle;
+    }
+
+    if (this.vehicleDataPaused) {
+      this.applyFreshControlFromSession();
+      return this.lastPolledVehicle;
+    }
+
+    const pollDue = this.sessionProbePending || plugInBurstShouldPoll(burst);
+    if (!pollDue) {
+      this.applyFreshControlFromSession();
+      const nextAt =
+        this.lastFallbackAttemptAt > 0
+          ? this.lastFallbackAttemptAt + config.pollIntervalMs
+          : this.plugInBurstStartedAt + config.pollIntervalMs;
+      this.status.teslaWait = "none";
+      this.status.nextTeslaAttemptAt = new Date(Math.max(now, nextAt));
+      return hintFresh && hint ? this.buildStateFromHint(hint) : this.lastPolledVehicle;
+    }
+
+    if (!this.armPaidCall()) {
+      this.applyFreshControlFromSession();
+      this.publishBlockStatus();
+      return this.lastPolledVehicle;
+    }
+
+    this.sessionProbePending = false;
+    const polled = await this.pollDirect("plug_in_burst");
+    if (Date.now() < this.rateLimitedUntil || Date.now() < this.authPausedUntil) {
+      this.applyFreshControlFromSession();
+      this.publishBlockStatus();
+      return this.lastPolledVehicle;
+    }
+
+    if (!polled) {
+      this.applyFreshControlFromSession();
+      return this.lastPolledVehicle;
+    }
+
+    this.notePlugInObservation(polled.pluggedIn, polled.chargingState, "poll");
+    if (plugInBurstComplete(polled.chargingState)) {
+      this.clearChargeStartConfirm("charging");
+      this.haveFreshControlState = true;
+      this.status.teslaWait = "none";
+      this.status.nextTeslaAttemptAt = null;
+      return polled;
+    }
+    if (this.terminalChargeState(polled.chargingState, polled.pluggedIn)) {
+      this.endPlugInBurst("terminal_state");
+      this.clearChargeStartConfirm("terminal_state");
+      this.haveFreshControlState = true;
+      return polled;
+    }
+
+    this.applyFreshControlFromSession();
+    this.status.teslaWait = "none";
+    this.status.nextTeslaAttemptAt = null;
+    return polled;
   }
 
   /**
@@ -828,14 +1025,14 @@ export class ChargeController extends EventEmitter {
     if (chargeStartConfirmCapReached(confirm)) {
       this.clearChargeStartConfirm("cap");
       this.markChargingStarting();
-      this.haveFreshControlState = false;
+      this.applyFreshControlFromSession();
       return this.lastPolledVehicle;
     }
 
     if (!chargeStartConfirmShouldPoll(confirm)) {
       this.markChargingStarting();
-      this.haveFreshControlState = false;
-      const gap = config.tesla.telemetryRecoveryPollMs;
+      this.applyFreshControlFromSession();
+      const gap = this.plugInBurstActive ? config.pollIntervalMs : config.tesla.telemetryRecoveryPollMs;
       const nextAt =
         this.lastFallbackAttemptAt > 0 ? this.lastFallbackAttemptAt + gap : this.chargeStartConfirmFirstAt + gap;
       this.status.teslaWait = "none";
@@ -858,7 +1055,7 @@ export class ChargeController extends EventEmitter {
 
     if (!polled) {
       this.markChargingStarting();
-      this.haveFreshControlState = false;
+      this.applyFreshControlFromSession();
       const followUp = this.recoveryPlan(Date.now(), hintFresh);
       this.publishTeslaWait(followUp);
       return this.lastPolledVehicle;
@@ -866,6 +1063,7 @@ export class ChargeController extends EventEmitter {
 
     if (polled.chargingState === "Charging" || polled.chargingState === "Starting") {
       this.clearChargeStartConfirm("charging");
+      this.notePlugInObservation(polled.pluggedIn, polled.chargingState, "poll");
       this.haveFreshControlState = true;
       this.status.teslaWait = "none";
       this.status.nextTeslaAttemptAt = null;
@@ -879,7 +1077,7 @@ export class ChargeController extends EventEmitter {
     }
 
     this.markChargingStarting();
-    this.haveFreshControlState = false;
+    this.applyFreshControlFromSession();
     this.status.teslaWait = "none";
     this.status.nextTeslaAttemptAt = null;
     return this.lastPolledVehicle;
@@ -1372,6 +1570,8 @@ export class ChargeController extends EventEmitter {
     // there's nothing left for solar charging to do until it's plugged back
     // in, so turn the automation off instead of leaving it idling and still
     // paying for telemetry/poll cycles against a car that isn't there.
+    this.notePlugInObservation(vehicle.pluggedIn, vehicle.chargingState, "decide");
+
     if (!vehicle.pluggedIn) {
       log.info({ vehicleTag: this.status.vehicleTag }, "Vehicle unplugged - turning off solar charging automation");
       this.status.decision = "idle";
@@ -1420,10 +1620,15 @@ export class ChargeController extends EventEmitter {
       }
 
       if (this.aboveStartThresholdCount >= config.stableCyclesToStart) {
-        const ok = await this.applyCharge(config.minChargeAmps, vehicle);
+        this.beginPlugInBurst("start_decision");
+        let startAmps = clamp(this.ampsAvailable(surplusW, vehicle), config.minChargeAmps, config.maxChargeAmps);
+        if (solarStale) {
+          startAmps = Math.min(startAmps, vehicle.chargeAmps > 0 ? vehicle.chargeAmps : config.minChargeAmps);
+        }
+        const ok = await this.applyCharge(startAmps, vehicle);
         if (ok) {
           this.status.decision = "charging";
-          this.status.targetAmps = config.minChargeAmps;
+          this.status.targetAmps = Math.round(startAmps);
         } else {
           this.status.decision = "waiting_for_stability";
           this.status.targetAmps = null;
@@ -1571,6 +1776,8 @@ export class ChargeController extends EventEmitter {
     if (this.status.vehicle) this.status.vehicle = patch(this.status.vehicle);
     if (this.lastPolledVehicle) this.lastPolledVehicle = patch(this.lastPolledVehicle);
     else if (this.status.vehicle) this.lastPolledVehicle = this.status.vehicle;
+    this.beginPlugInBurst("optimistic_starting");
+    this.haveFreshControlState = true;
   }
 
   /**
@@ -1766,6 +1973,8 @@ export class ChargeController extends EventEmitter {
         lastAmpAttemptSucceeded: this.lastAmpAttemptSucceeded,
         sessionBundleOpen: this.sessionBundleOpen,
         explicitSession: this.explicitSession,
+        plugInBurstActive: this.plugInBurstActive,
+        minChargeAmps: config.minChargeAmps,
       })
     ) {
       return "held";
