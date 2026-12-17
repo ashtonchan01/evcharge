@@ -34,6 +34,11 @@ import {
   TeslaWait,
   vehicleDataDayKey,
 } from "./teslaRecovery.js";
+import {
+  ampRaiseBlockedUntilSolarMs,
+  chargeAmpsAvailable,
+  solarSampleAllowsAmpRaise,
+} from "./chargeRamp.js";
 import { loadActiveVehicleTag, loadSolarEnabled, saveActiveVehicleTag, saveSolarEnabled } from "./chargeSettings.js";
 import { loadTeslaHolds, saveTeslaHolds } from "./teslaHolds.js";
 
@@ -139,6 +144,12 @@ export class ChargeController extends EventEmitter {
   private lastAmpCommandAt = 0;
   /** Timestamp of the last set_charging_amps Tesla accepted (success only). */
   private lastAmpAcceptedAt = 0;
+  /**
+   * Do not raise amps until GoodWe reports a sample at or after this time
+   * (ms). Set from the solar snapshot timestamp when charge_start or a
+   * raising set_charging_amps is accepted. Lowering is never gated.
+   */
+  private ampRaiseBlockedUntilSolarMs = 0;
   private lastStartAttemptSucceeded = true;
   private lastStopAttemptSucceeded = true;
   private lastAmpAttemptSucceeded = true;
@@ -566,7 +577,7 @@ export class ChargeController extends EventEmitter {
         // don't flash blank. decide() is still given null in that case.
         this.status.vehicle = vehicle ?? this.lastPolledVehicle;
         const controlVehicle = this.haveFreshControlState ? (vehicle ?? this.lastPolledVehicle) : null;
-        await this.decide(surplusW, controlVehicle, solarStale);
+        await this.decide(surplusW, solar.loadPowerW, solar.timestamp, controlVehicle, solarStale);
       }
     } catch (err) {
       this.status.lastError = err instanceof Error ? err.message : String(err);
@@ -1137,7 +1148,13 @@ export class ChargeController extends EventEmitter {
   }
 
   private surplusPollReady(): boolean {
-    return surplusAllowsVehicleDataPoll(this.status.surplusW, config.minPollSurplusW, this.pollSurplusVehicle());
+    const loadPowerW = this.status.solar?.loadPowerW;
+    return surplusAllowsVehicleDataPoll(
+      this.status.surplusW,
+      config.minPollSurplusW,
+      this.pollSurplusVehicle(),
+      loadPowerW
+    );
   }
 
   private recoveryPlan(now: number, telemetryFresh: boolean): RecoveryPlan {
@@ -1427,7 +1444,11 @@ export class ChargeController extends EventEmitter {
           reason,
           surplusW: this.status.surplusW,
           minPollSurplusW: config.minPollSurplusW,
-          carAvailableW: carAvailableSurplusW(this.status.surplusW, this.pollSurplusVehicle()),
+          carAvailableW: carAvailableSurplusW(
+            this.status.surplusW,
+            this.pollSurplusVehicle(),
+            this.status.solar?.loadPowerW
+          ),
         },
         "vehicle_data skipped — surplus below minimum charge power"
       );
@@ -1506,12 +1527,29 @@ export class ChargeController extends EventEmitter {
     }
   }
 
-  private ampsAvailable(surplusW: number, vehicle: VehicleChargeState): number {
-    const evDrawW = vehicle.chargerVoltage * vehicle.chargerActualCurrent;
-    return wattsToAmps(surplusW + evDrawW);
+  private ampsAvailable(surplusW: number, loadPowerW: number, vehicle: VehicleChargeState): number {
+    return chargeAmpsAvailable(
+      surplusW,
+      loadPowerW,
+      vehicle,
+      config.chargerVoltage,
+      config.chargerPhases
+    );
   }
 
-  private async decide(surplusW: number, vehicle: VehicleChargeState | null, solarStale: boolean): Promise<void> {
+  private markAmpRaiseGate(): void {
+    const solarTs = this.status.solar?.timestamp?.getTime();
+    if (solarTs === undefined || !Number.isFinite(solarTs)) return;
+    this.ampRaiseBlockedUntilSolarMs = ampRaiseBlockedUntilSolarMs(solarTs);
+  }
+
+  private async decide(
+    surplusW: number,
+    loadPowerW: number,
+    solarTimestamp: Date,
+    vehicle: VehicleChargeState | null,
+    solarStale: boolean
+  ): Promise<void> {
     this.status.statusNote = null;
     if (!this.status.override.enabled) {
       // The charging switch is the only off control. Off stops the car and
@@ -1561,7 +1599,7 @@ export class ChargeController extends EventEmitter {
       // reading was Charging and surplus cannot hold the minimum rate, so
       // a phone that still shows the old 12 A does not leave the car there
       // while solar is under the threshold.
-      if (await this.stopStaleChargeIfUnsustainable(surplusW)) return;
+      if (await this.stopStaleChargeIfUnsustainable(surplusW, loadPowerW)) return;
       this.status.decision = "unavailable";
       return;
     }
@@ -1621,7 +1659,11 @@ export class ChargeController extends EventEmitter {
 
       if (this.aboveStartThresholdCount >= config.stableCyclesToStart) {
         this.beginPlugInBurst("start_decision");
-        let startAmps = clamp(this.ampsAvailable(surplusW, vehicle), config.minChargeAmps, config.maxChargeAmps);
+        let startAmps = clamp(
+          this.ampsAvailable(surplusW, loadPowerW, vehicle),
+          config.minChargeAmps,
+          config.maxChargeAmps
+        );
         if (solarStale) {
           startAmps = Math.min(startAmps, vehicle.chargeAmps > 0 ? vehicle.chargeAmps : config.minChargeAmps);
         }
@@ -1648,9 +1690,7 @@ export class ChargeController extends EventEmitter {
     // (reported directly by the vehicle, independent of the wall connector)
     // back in, otherwise raising the charge current would eat its own
     // surplus and the loop would never ramp up.
-    const evDrawW = vehicle.chargerVoltage * vehicle.chargerActualCurrent;
-    const targetSurplusW = surplusW + evDrawW;
-    const ampsAvailable = this.ampsAvailable(surplusW, vehicle);
+    const ampsAvailable = this.ampsAvailable(surplusW, loadPowerW, vehicle);
 
     // Ramp amps down as the available surplus shrinks; stop outright once
     // the minimum charge rate isn't sustainable for STABLE_CYCLES_TO_STOP
@@ -1690,6 +1730,13 @@ export class ChargeController extends EventEmitter {
       // figure and make surplus look bigger than it really is. Holding or
       // decreasing is still safe either way.
       amps = Math.min(amps, vehicle.chargeAmps);
+    }
+    const reportedAmps = vehicle.chargeAmps;
+    if (
+      amps > reportedAmps &&
+      !solarSampleAllowsAmpRaise(solarTimestamp.getTime(), this.ampRaiseBlockedUntilSolarMs)
+    ) {
+      amps = Math.min(amps, reportedAmps);
     }
     this.status.decision = "charging";
     this.status.targetAmps = Math.round(amps);
@@ -1785,7 +1832,7 @@ export class ChargeController extends EventEmitter {
    * support the minimum amps. Count toward the same stop threshold the
    * live path uses, then send one stop. A stale Stopped car is ignored.
    */
-  private async stopStaleChargeIfUnsustainable(surplusW: number): Promise<boolean> {
+  private async stopStaleChargeIfUnsustainable(surplusW: number, loadPowerW: number): Promise<boolean> {
     if (!this.status.override.enabled) return false;
     const last = this.status.vehicle;
     if (!last || (last.chargingState !== "Charging" && last.chargingState !== "Starting")) return false;
@@ -1801,7 +1848,7 @@ export class ChargeController extends EventEmitter {
       this.status.statusNote = null;
       return true;
     }
-    if (this.ampsAvailable(surplusW, last) >= config.minChargeAmps) {
+    if (this.ampsAvailable(surplusW, loadPowerW, last) >= config.minChargeAmps) {
       this.belowStopThresholdCount = 0;
       this.status.decision = "charging";
       // Keep the bar free for the next-check countdown; do not narrate the hold.
@@ -1885,6 +1932,7 @@ export class ChargeController extends EventEmitter {
       await this.tesla.startCharging();
       this.lastStartCommandAt = Date.now();
       this.lastStartAttemptSucceeded = true;
+      this.markAmpRaiseGate();
       // Mirror markChargingStopped: patch display immediately, then try one
       // vehicle_data confirm so State / volts / amps leave the pre-start
       // Stopped snapshot even when fleet telemetry is silent.
@@ -1987,6 +2035,7 @@ export class ChargeController extends EventEmitter {
       this.lastAmpAcceptedAt = acceptedAt;
       this.lastAmpAttemptSucceeded = true;
       this.lastCommandedAmps = rounded;
+      if (rounded > reportedAmps) this.markAmpRaiseGate();
       if (this.status.vehicle) this.status.vehicle = { ...this.status.vehicle, chargeAmps: rounded };
       if (this.lastPolledVehicle) this.lastPolledVehicle = { ...this.lastPolledVehicle, chargeAmps: rounded };
       return "sent";
@@ -1999,12 +2048,6 @@ export class ChargeController extends EventEmitter {
       return "failed";
     }
   }
-}
-
-function wattsToAmps(watts: number): number {
-  if (watts <= 0) return 0;
-  const volts = config.chargerVoltage * config.chargerPhases;
-  return Math.floor(watts / volts);
 }
 
 function clamp(v: number, min: number, max: number): number {
