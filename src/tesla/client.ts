@@ -5,6 +5,7 @@ import { chargeLimitCommandBody } from "../chargeLimit.js";
 import { config } from "../config.js";
 import { logger } from "../util/logger.js";
 import { evaluateTeslaCommandResult, teslaCommandFailureReason } from "./commandResult.js";
+import { withTransientVehicleCommandRetry } from "./commandRetry.js";
 import { vehicleLabel } from "../vehicleLabel.js";
 import { describeTeslaHttpBody, resolveFleetAuthUrl } from "./authUrl.js";
 
@@ -299,21 +300,28 @@ export class TeslaFleetClient {
   }
 
   async startCharging(): Promise<void> {
-    log.info("Sending charge_start");
-    const parsed = await this.command("charge_start");
-    this.assertCommandAccepted("charge_start", parsed);
+    await withTransientVehicleCommandRetry("charge_start", async () => {
+      log.info("Sending charge_start");
+      const parsed = await this.command("charge_start");
+      this.assertCommandAccepted("charge_start", parsed);
+    });
   }
 
   async stopCharging(): Promise<void> {
-    log.info("Sending charge_stop");
-    const parsed = await this.command("charge_stop");
-    this.assertCommandAccepted("charge_stop", parsed);
+    await withTransientVehicleCommandRetry("charge_stop", async () => {
+      log.info("Sending charge_stop");
+      const parsed = await this.command("charge_stop");
+      this.assertCommandAccepted("charge_stop", parsed);
+    });
   }
 
   async setChargeAmps(amps: number): Promise<void> {
-    log.info({ amps }, "Sending set_charging_amps");
-    const parsed = await this.command("set_charging_amps", { charging_amps: Math.round(amps) });
-    this.assertCommandAccepted("set_charging_amps", parsed);
+    const rounded = Math.round(amps);
+    await withTransientVehicleCommandRetry("set_charging_amps", async () => {
+      log.info({ amps: rounded }, "Sending set_charging_amps");
+      const parsed = await this.command("set_charging_amps", { charging_amps: rounded });
+      this.assertCommandAccepted("set_charging_amps", parsed);
+    });
   }
 
   async setChargeLimit(percent: number): Promise<void> {
