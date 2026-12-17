@@ -14,6 +14,8 @@
  * so we probe first and wake only if that probe gets nothing.
  */
 
+import { carAvailableWatts } from "./chargeRamp.js";
+
 export type TeslaWait =
   | "none"
   | "waking"
@@ -32,9 +34,13 @@ export function minChargePowerW(minChargeAmps: number, chargerVoltage: number, c
 /** Watts available to offer the car — same surplus + EV draw as ampsAvailable. */
 export function carAvailableSurplusW(
   surplusW: number | null | undefined,
-  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null
+  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null,
+  loadPowerW?: number | null
 ): number | null {
   if (surplusW === null || surplusW === undefined || !Number.isFinite(surplusW)) return null;
+  if (vehicle && loadPowerW !== null && loadPowerW !== undefined && Number.isFinite(loadPowerW)) {
+    return carAvailableWatts(surplusW, loadPowerW, vehicle);
+  }
   const evDrawW = vehicle ? Number(vehicle.chargerVoltage) * Number(vehicle.chargerActualCurrent) : 0;
   if (!Number.isFinite(evDrawW)) return surplusW;
   return surplusW + evDrawW;
@@ -44,9 +50,10 @@ export function carAvailableSurplusW(
 export function surplusAllowsVehicleDataPoll(
   surplusW: number | null | undefined,
   minPollSurplusW: number,
-  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null
+  vehicle?: { chargerVoltage: number; chargerActualCurrent: number } | null,
+  loadPowerW?: number | null
 ): boolean {
-  const available = carAvailableSurplusW(surplusW, vehicle);
+  const available = carAvailableSurplusW(surplusW, vehicle, loadPowerW);
   if (available === null) return false;
   return available >= minPollSurplusW;
 }

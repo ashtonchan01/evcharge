@@ -253,6 +253,7 @@ describe("surplus vehicle_data gate", () => {
     assert.equal(carAvailableSurplusW(800, vehicle), 800 + 2880);
     assert.equal(carAvailableSurplusW(-3200, vehicle), -320);
     assert.equal(carAvailableSurplusW(800, null), 800);
+    assert.equal(carAvailableSurplusW(800, vehicle, 500), 800 + 500);
   });
 
   it("allows polls when car-available surplus meets the threshold", () => {
