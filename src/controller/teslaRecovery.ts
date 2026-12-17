@@ -98,6 +98,64 @@ export function commandGapElapsed(now: number, lastAt: number, minIntervalMs: nu
   return now - lastAt >= minIntervalMs;
 }
 
+export const DEFAULT_PLUG_IN_BURST_MAX_MS = 180_000;
+
+export function chargingSessionActive(state: string): boolean {
+  return state === "Charging" || state === "Starting";
+}
+
+export interface PlugInBurstPollInput {
+  now: number;
+  active: boolean;
+  startedAt: number;
+  lastFallbackAttemptAt: number;
+  pollIntervalMs: number;
+  maxDurationMs: number;
+}
+
+/** Burst window expired — stop paying for vehicle_data every solar cycle. */
+export function plugInBurstCapReached(input: PlugInBurstPollInput): boolean {
+  if (!input.active || input.startedAt <= 0) return false;
+  return input.now - input.startedAt > input.maxDurationMs;
+}
+
+/** Poll cadence during plug-in burst (solar cycle), not the recovery gap. */
+export function plugInBurstShouldPoll(input: PlugInBurstPollInput): boolean {
+  if (!input.active || plugInBurstCapReached(input)) return false;
+  const gap = Math.max(input.pollIntervalMs, 1);
+  const since =
+    input.lastFallbackAttemptAt <= 0 ? Number.POSITIVE_INFINITY : input.now - input.lastFallbackAttemptAt;
+  return since >= gap;
+}
+
+/** Burst ends once Tesla reports a live Charging session (Starting keeps polling). */
+export function plugInBurstComplete(chargingState: string): boolean {
+  return chargingState === "Charging";
+}
+
+/**
+ * True when the last successful read is enough to command amps during burst
+ * or right after charge_start (optimistic Starting counts).
+ */
+export function controlStateFreshForSession(vehicle: { chargingState: string } | null | undefined): boolean {
+  if (!vehicle) return false;
+  return chargingSessionActive(vehicle.chargingState);
+}
+
+/** Skip the amp-change interval during burst while still at the configured start rate. */
+export function plugInBurstAmpGapBypass(input: {
+  plugInBurstActive: boolean;
+  targetAmps: number;
+  lastCommandedAmps: number | null;
+  minChargeAmps: number;
+}): boolean {
+  if (!input.plugInBurstActive) return false;
+  const target = Math.round(input.targetAmps);
+  if (target > Math.round(input.minChargeAmps)) return false;
+  if (input.lastCommandedAmps === null) return true;
+  return Math.round(input.lastCommandedAmps) <= Math.round(input.minChargeAmps);
+}
+
 export function ampSendGapOpen(input: {
   now: number;
   lastAmpCommandAt: number;
@@ -110,8 +168,25 @@ export function ampSendGapOpen(input: {
   lastAmpAttemptSucceeded: boolean;
   sessionBundleOpen: boolean;
   explicitSession: boolean;
+  plugInBurstActive?: boolean;
+  minChargeAmps?: number;
 }): boolean {
   if (input.explicitSession || input.sessionBundleOpen) return true;
+  if (input.plugInBurstActive && input.minChargeAmps !== undefined) {
+    if (
+      plugInBurstAmpGapBypass({
+        plugInBurstActive: true,
+        targetAmps: input.targetAmps,
+        lastCommandedAmps: input.lastCommandedAmps,
+        minChargeAmps: input.minChargeAmps,
+      })
+    ) {
+      return true;
+    }
+  }
+  if (input.plugInBurstActive && !ampCommandIsIdenticalRepeat(input.targetAmps, input.lastCommandedAmps)) {
+    return true;
+  }
   if (ampCommandIsIdenticalRepeat(input.targetAmps, input.lastCommandedAmps)) {
     return commandGapElapsed(input.now, input.lastAmpCommandAt, input.commandMinIntervalMs);
   }
@@ -230,11 +305,13 @@ export interface ChargeStartConfirmInput {
 }
 
 /** Whether charge_start confirmation may spend another vehicle_data (gap + cap). */
-export function chargeStartConfirmShouldPoll(input: ChargeStartConfirmInput): boolean {
+export function chargeStartConfirmShouldPoll(
+  input: ChargeStartConfirmInput & { burstPollIntervalMs?: number }
+): boolean {
   if (!input.pending) return false;
   if (input.attempts >= input.maxAttempts) return false;
   if (input.firstAttemptAt > 0 && input.now - input.firstAttemptAt > input.maxDurationMs) return false;
-  const gap = Math.max(input.recoveryPollMs, 1);
+  const gap = Math.max(input.burstPollIntervalMs ?? input.recoveryPollMs, 1);
   const since =
     input.lastFallbackAttemptAt <= 0 ? Number.POSITIVE_INFINITY : input.now - input.lastFallbackAttemptAt;
   return since >= gap;
