@@ -118,7 +118,11 @@ function decisionView(status) {
     return {
       cls: "asleep",
       label: "Car asleep",
-      note: countdown ? `Next try in ${countdown}` : "Waiting for telemetry",
+      note: status.wakeNotice
+        ? status.wakeNotice
+        : countdown
+          ? `Next try in ${countdown}`
+          : "Waiting for telemetry",
     };
   }
   if (status.teslaWait === "quiet_hours") {
@@ -177,9 +181,9 @@ function tickCountdown() {
   }
 
   // Only mid-wake / rate-limit / budget / quiet-hours notes use decision-note.
-  // Otherwise always fill the thin bar with the next-check countdown so the
-  // phone never sees an empty Online/Charging pill.
-  const note = view.note || "";
+  // The wake-failure notice has its own banner, so keep the thin bar free
+  // for the next-check countdown unless a shorter wait note is showing.
+  const note = latestStatus.wakeNotice ? "" : view.note || "";
   setText("decision-note", note);
 
   const pollEl = $("next-poll");
@@ -224,6 +228,13 @@ function render(status) {
 
   latestStatus = status;
   setText("last-error", status.lastError || "");
+  const wakeNoticeEl = $("wake-notice");
+  if (wakeNoticeEl) {
+    const notice = status.wakeNotice || "";
+    wakeNoticeEl.textContent = notice;
+    if (notice) wakeNoticeEl.removeAttribute("hidden");
+    else wakeNoticeEl.hidden = true;
+  }
 
   nextPollAt =
     !checksIdle(status) && status.lastPollAt

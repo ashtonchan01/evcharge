@@ -45,7 +45,7 @@ import {
   surplusReadyToStart,
   telemetryResumesVehicleDataPoll,
   vehicleDataDayKey,
-  wakeCooldownOpen,
+  wakeRetryGapOpen,
 } from "../src/controller/teslaRecovery.ts";
 
 const FIVE_MIN = 300_000;
@@ -1344,7 +1344,7 @@ describe("GET /api/vehicles cache", () => {
 });
 
 describe("enable solar inside the recovery gap", () => {
-  it("clears the asleep wait and polls once without wake_up", async () => {
+  it("clears the asleep wait, polls once, and may wake on a fresh Solar On", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
     const polls: number[] = [];
@@ -1397,12 +1397,11 @@ describe("enable solar inside the recovery gap", () => {
     for (let i = 0; i < 50 && internal.tickInFlight; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.equal(polls.length, 1);
-    assert.equal(wakes.length, 0);
+    assert.ok(polls.length >= 1, "Solar On still probes vehicle_data");
+    assert.equal(wakes.length, 1, "Solar On starts a fresh wake session after the asleep probe");
 
     await internal.tick();
-    assert.equal(wakes.length, 0);
-    assert.equal(polls.length, 1, "no extra poll while paused after the enable probe fails");
+    assert.equal(wakes.length, 1, "30s retry gap blocks another wake on the next tick");
   });
 });
 
@@ -1558,7 +1557,7 @@ describe("asleep wake with solar surplus", () => {
     internal.aboveStartThresholdCount = config.stableCyclesToStart;
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
     await internal.tick();
-    assert.equal(wakes.length, 1, "cooldown blocks another wake_up on the next tick");
+    assert.equal(wakes.length, 1, "30s retry gap blocks another wake_up on the next tick");
   });
 
   it("does not wake when disabled or surplus is below the start threshold", () => {
@@ -1571,7 +1570,9 @@ describe("asleep wake with solar surplus", () => {
       suppressWake: false,
       wakeSuppressed: false,
       lastWakeAttemptAt: 0,
-      wakeCooldownMs: THIRTY_MIN,
+      wakeRetryGapMs: 30_000,
+      wakeFailedAttempts: 0,
+      wakeMaxAttempts: 3,
       vehicleDataPaused: true,
     };
     assert.equal(
@@ -1611,9 +1612,9 @@ describe("asleep wake with solar surplus", () => {
     );
   });
 
-  it("enforces wake cooldown to prevent wake loops", () => {
-    assert.equal(wakeCooldownOpen(100_000, 90_000, THIRTY_MIN), false);
-    assert.equal(wakeCooldownOpen(100_000 + THIRTY_MIN, 90_000, THIRTY_MIN), true);
+  it("enforces the 30s wake retry gap and 3-attempt cap", () => {
+    assert.equal(wakeRetryGapOpen(100_000, 90_000, 30_000), false);
+    assert.equal(wakeRetryGapOpen(100_000 + 30_000, 90_000, 30_000), true);
     const base = {
       now: 1_000_000,
       solarEnabled: true,
@@ -1624,12 +1625,22 @@ describe("asleep wake with solar surplus", () => {
       suppressWake: false,
       wakeSuppressed: false,
       surplusStartReady: true,
-      lastWakeAttemptAt: 1_000_000 - 60_000,
-      wakeCooldownMs: THIRTY_MIN,
+      lastWakeAttemptAt: 1_000_000 - 10_000,
+      wakeRetryGapMs: 30_000,
+      wakeFailedAttempts: 0,
+      wakeMaxAttempts: 3,
       vehicleDataPaused: true,
     };
     assert.equal(shouldWakeAfterAsleepMiss(base), false);
-    assert.equal(shouldWakeAfterAsleepMiss({ ...base, lastWakeAttemptAt: 1_000_000 - THIRTY_MIN - 1 }), true);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...base, lastWakeAttemptAt: 1_000_000 - 30_000 - 1 }), true);
+    assert.equal(
+      shouldWakeAfterAsleepMiss({
+        ...base,
+        lastWakeAttemptAt: 1_000_000 - 30_000 - 1,
+        wakeFailedAttempts: 3,
+      }),
+      false
+    );
   });
 
   it("suppresses further wakes after waking an unplugged car", async () => {
@@ -1697,7 +1708,7 @@ describe("asleep wake with solar surplus", () => {
     assert.equal(internal.wakeSuppressed, true);
 
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
-    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 5_000;
+    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeRetryGapMs - 5_000;
     await internal.tick();
     assert.equal(wakes, 1, "unplugged stays suppressed so later ticks do not wake");
   });

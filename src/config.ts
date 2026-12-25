@@ -89,8 +89,13 @@ const schema = z.object({
   // Minimum gap between direct recovery polls while telemetry is stale, so
   // a vehicle that's offline/deep-asleep doesn't get polled every cycle.
   TESLA_TELEMETRY_RECOVERY_POLL_MS: numeric().default("300000"),
-  // Minimum gap between automatic wake_up attempts while solar charging is On.
-  TESLA_WAKE_COOLDOWN_MS: numeric().default("300000"),
+  // Automatic wake_up while solar charging is On: at most this many tries,
+  // then stop and show a dashboard notice until Solar Off/On, a vehicle
+  // switch, or the car comes online.
+  TESLA_WAKE_MAX_ATTEMPTS: numeric().default("3"),
+  // Minimum gap between those automatic wake_up attempts (default 30 s,
+  // matching the live 30 s control loop).
+  TESLA_WAKE_RETRY_GAP_MS: numeric().default("30000"),
   // After wake_up reports the car is still asleep/offline, wait this long
   // before the next vehicle_data poll. Bounded by TESLA_WAKE_POLL_MAX_MS.
   TESLA_WAKE_POLL_RETRY_MS: numeric().default("7000"),
@@ -223,7 +228,8 @@ export const config = {
     telemetryStaleMs: env.TESLA_TELEMETRY_STALE_MS!,
     telemetryChargingStaleMs: env.TESLA_TELEMETRY_CHARGING_STALE_MS!,
     telemetryRecoveryPollMs: env.TESLA_TELEMETRY_RECOVERY_POLL_MS!,
-    wakeCooldownMs: env.TESLA_WAKE_COOLDOWN_MS!,
+    wakeMaxAttempts: env.TESLA_WAKE_MAX_ATTEMPTS!,
+    wakeRetryGapMs: env.TESLA_WAKE_RETRY_GAP_MS!,
     wakePollRetryMs: env.TESLA_WAKE_POLL_RETRY_MS!,
     wakePollMaxMs: env.TESLA_WAKE_POLL_MAX_MS!,
     rateLimitCooldownMs: env.TESLA_RATE_LIMIT_COOLDOWN_MS!,
