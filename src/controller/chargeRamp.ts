@@ -1,5 +1,10 @@
 /** Wait for a fresher GoodWe sample before raising amps after charge_start / set_charging_amps. */
 export const AMP_RAISE_SOLAR_GATE_MS = 30_000;
+/**
+ * A 30 s POLL_INTERVAL_MS loop plus a slower GoodWe fetch can land the next
+ * sample at 29.x s. Allow that tick instead of skipping a whole extra cycle.
+ */
+export const AMP_RAISE_SOLAR_GATE_JITTER_MS = 5_000;
 
 /** Car draw that is already included in the GoodWe house-load reading. */
 export function clampEvDrawInLoad(evDrawW: number, loadPowerW: number): number {
@@ -45,8 +50,13 @@ export function ampRaiseBlockedUntilSolarMs(solarTimestampMsAtCommand: number, g
 }
 
 /** True when this GoodWe sample is fresh enough to raise charge amps again. */
-export function solarSampleAllowsAmpRaise(solarTimestampMs: number, blockedUntilSolarMs: number): boolean {
+export function solarSampleAllowsAmpRaise(
+  solarTimestampMs: number,
+  blockedUntilSolarMs: number,
+  jitterMs = AMP_RAISE_SOLAR_GATE_JITTER_MS
+): boolean {
   if (blockedUntilSolarMs <= 0) return true;
   if (!Number.isFinite(solarTimestampMs)) return false;
-  return solarTimestampMs >= blockedUntilSolarMs;
+  const jitter = Number.isFinite(jitterMs) && jitterMs > 0 ? jitterMs : 0;
+  return solarTimestampMs >= blockedUntilSolarMs - jitter;
 }
