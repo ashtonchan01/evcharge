@@ -326,6 +326,21 @@ dd { margin: 0; font-weight: 600; text-align: right; font-variant-numeric: tabul
   display: block;
 }
 
+.wake-notice {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 90, 122, 0.12);
+  border: 1px solid rgba(255, 90, 122, 0.45);
+  color: #ffd0d8;
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.wake-notice[hidden] {
+  display: none !important;
+}
+
 .panel {
   background: var(--card);
   border: 1px solid var(--card-border);

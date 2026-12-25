@@ -7,7 +7,8 @@ process.env.TESLA_REFRESH_TOKEN ??= "test-refresh";
 process.env.TESLA_VEHICLE_TAG ??= "5YJ3TESTVIN000001";
 process.env.QUIET_HOURS_START ??= "";
 process.env.QUIET_HOURS_END ??= "";
-process.env.TESLA_WAKE_COOLDOWN_MS ??= "300000";
+process.env.TESLA_WAKE_MAX_ATTEMPTS ??= "3";
+process.env.TESLA_WAKE_RETRY_GAP_MS ??= "30000";
 process.env.TESLA_WAKE_POLL_RETRY_MS ??= "15";
 process.env.TESLA_WAKE_POLL_MAX_MS ??= "40";
 
@@ -16,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { shouldWakeAfterAsleepMiss } from "../src/controller/teslaRecovery.ts";
+import { shouldWakeAfterAsleepMiss, wakeFailedNotice, wakeRetryGapOpen } from "../src/controller/teslaRecovery.ts";
 
 const { TeslaApiError, TeslaFleetClient, parseRetryAfterMs } = await import("../src/tesla/client.ts");
 
@@ -74,6 +75,13 @@ async function settle(internal: { tickInFlight: boolean }): Promise<void> {
 function asleepError(): InstanceType<typeof TeslaApiError> {
   return new TeslaApiError("HTTP 408 vehicle unavailable: vehicle is offline or asleep", 408);
 }
+
+function ageWakeGap(internal: { lastWakeAttemptAt: number }, gapMs: number): void {
+  internal.lastWakeAttemptAt = Date.now() - gapMs - 1_000;
+}
+
+const WAKE_NOTICE =
+  "Car didn't wake after 3 attempts — check car signal or Tesla app, then toggle Solar Off/On to retry.";
 
 describe("TeslaFleetClient.wakeUp", () => {
   it("POSTs wake_up on the Fleet API host and reports online", async () => {
@@ -257,7 +265,60 @@ describe("automatic wake_up while solar is on", () => {
     assert.equal(internal.vehicleDataPaused, false);
   });
 
-  it("enforces TESLA_WAKE_COOLDOWN_MS so later ticks cannot spam wake_up", async () => {
+  it("retries wake_up 3 times with a 30s gap when the car stays asleep", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+    const wakeAt: number[] = [];
+    const tesla = {
+      getVehicleTag: () => VIN,
+      setVehicleTag() {},
+      async getChargeState() {
+        throw asleepError();
+      },
+      async wakeUp() {
+        wakeAt.push(Date.now());
+        return { online: false, state: "asleep" };
+      },
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+    const controller = new ChargeController(
+      { getSnapshot: async () => solar(4500, 400) } as never,
+      tesla as never,
+      null
+    );
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      tickInFlight: boolean;
+      lastWakeAttemptAt: number;
+    };
+
+    assert.equal(config.tesla.wakeMaxAttempts, 3);
+    assert.equal(config.tesla.wakeRetryGapMs, 30_000);
+
+    controller.setEnabled(true, "dashboard");
+    await settle(internal);
+    assert.equal(wakeAt.length, 1, "first wake_up on Solar On");
+
+    await internal.tick();
+    assert.equal(wakeAt.length, 1, "30s gap blocks a second wake_up on the next tick");
+
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    assert.equal(wakeAt.length, 2, "second wake_up after the 30s gap");
+
+    await internal.tick();
+    assert.equal(wakeAt.length, 2, "gap still holds after the second attempt");
+
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    assert.equal(wakeAt.length, 3, "third wake_up after another 30s gap");
+    assert.ok(wakeAt[1]! - wakeAt[0]! >= 0);
+  });
+
+  it("stops after the 3rd failed wake and sets the dashboard notice", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
     const { config } = await import("../src/config.ts");
@@ -289,20 +350,150 @@ describe("automatic wake_up while solar is on", () => {
 
     controller.setEnabled(true, "dashboard");
     await settle(internal);
-    assert.equal(wakes, 1);
-
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
     await internal.tick();
-    assert.equal(wakes, 1, "cooldown blocks a second wake_up on the next tick");
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    assert.equal(wakes, 3);
+    assert.equal(controller.getStatus().wakeNotice, WAKE_NOTICE);
+    assert.equal(controller.getStatus().statusNote, WAKE_NOTICE);
+
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    await internal.tick();
+    assert.equal(wakes, 3, "no further wake_up after the 3rd failed attempt");
+    assert.equal(controller.getStatus().wakeNotice, WAKE_NOTICE);
+  });
+
+  it("succeeds on attempt 1, 2, or 3, resets the counter, and starts charging", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+
+    for (const succeedOn of [1, 2, 3]) {
+      useFreshHoldsFile();
+      let wakes = 0;
+      let online = false;
+      let charging = false;
+      const starts: number[] = [];
+      const tesla = {
+        getVehicleTag: () => VIN,
+        setVehicleTag() {},
+        async getChargeState() {
+          if (!online) throw asleepError();
+          return {
+            ...stopped(true),
+            chargingState: charging ? "Charging" : "Stopped",
+            chargerVoltage: charging ? 240 : 0,
+            chargerActualCurrent: charging ? 8 : 0,
+            timestamp: new Date(),
+          };
+        },
+        async wakeUp() {
+          wakes += 1;
+          if (wakes >= succeedOn) {
+            online = true;
+            return { online: true, state: "online" };
+          }
+          return { online: false, state: "asleep" };
+        },
+        async startCharging() {
+          starts.push(Date.now());
+          charging = true;
+        },
+        async stopCharging() {},
+        async setChargeAmps() {},
+      };
+      const controller = new ChargeController(
+        { getSnapshot: async () => solar(4500, 400) } as never,
+        tesla as never,
+        null
+      );
+      const internal = controller as unknown as {
+        tick(): Promise<void>;
+        tickInFlight: boolean;
+        lastWakeAttemptAt: number;
+        wakeFailedAttempts: number;
+      };
+
+      controller.setEnabled(true, "dashboard");
+      await settle(internal);
+      while (wakes < succeedOn) {
+        ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+        await internal.tick();
+      }
+      assert.equal(wakes, succeedOn, `wake succeeds on attempt ${succeedOn}`);
+      assert.equal(internal.wakeFailedAttempts, 0, "success resets the failed-attempt counter");
+      assert.equal(controller.getStatus().wakeNotice, null, "success clears the wake notice");
+      assert.ok(starts.length >= 1, `charging starts after wake attempt ${succeedOn}`);
+    }
+  });
+
+  it("resets the 3-attempt counter when Solar is toggled Off then On, or the vehicle changes", async () => {
+    useFreshHoldsFile();
+    const { ChargeController } = await import("../src/controller/index.ts");
+    const { config } = await import("../src/config.ts");
+    const { saveActiveVehicleTag } = await import("../src/controller/chargeSettings.ts");
+    saveActiveVehicleTag(VIN);
+    let wakes = 0;
+    let tag = VIN;
+    const tesla = {
+      getVehicleTag: () => tag,
+      setVehicleTag(next: string) {
+        tag = next;
+      },
+      async getChargeState() {
+        throw asleepError();
+      },
+      async wakeUp() {
+        wakes += 1;
+        return { online: false, state: "asleep" };
+      },
+      async startCharging() {},
+      async stopCharging() {},
+      async setChargeAmps() {},
+    };
+    const controller = new ChargeController(
+      { getSnapshot: async () => solar(4500, 400) } as never,
+      tesla as never,
+      null
+    );
+    const internal = controller as unknown as {
+      tick(): Promise<void>;
+      tickInFlight: boolean;
+      lastWakeAttemptAt: number;
+      wakeFailedAttempts: number;
+    };
+
+    controller.setEnabled(true, "dashboard");
+    await settle(internal);
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    assert.equal(wakes, 3);
+    assert.equal(controller.getStatus().wakeNotice, WAKE_NOTICE);
 
     controller.setEnabled(false, "dashboard");
     await settle(internal);
     controller.setEnabled(true, "dashboard");
     await settle(internal);
-    assert.equal(wakes, 1, "cooldown still blocks wake_up after toggling On again");
+    assert.equal(wakes, 4, "Solar Off/On grants a fresh wake attempt");
+    assert.equal(controller.getStatus().wakeNotice, null);
+    assert.equal(internal.wakeFailedAttempts, 1);
 
-    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 1_000;
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
     await internal.tick();
-    assert.equal(wakes, 2, "wake is allowed after the cooldown while solar stays on");
+    ageWakeGap(internal, config.tesla.wakeRetryGapMs);
+    await internal.tick();
+    assert.equal(wakes, 6);
+    assert.equal(controller.getStatus().wakeNotice, WAKE_NOTICE);
+
+    controller.setVehicleTag("5YJ3TESTVIN000002", "dashboard");
+    await settle(internal);
+    assert.equal(wakes, 7, "switching vehicle grants a fresh wake attempt");
+    assert.equal(controller.getStatus().wakeNotice, null);
+    assert.equal(internal.wakeFailedAttempts, 1);
   });
 
   it("wakes on a later tick while solar is already on and the car is asleep", async () => {
@@ -355,26 +546,34 @@ describe("automatic wake_up while solar is on", () => {
     assert.ok(starts.length >= 1, "charging starts after the automatic wake");
   });
 
-  it("does not wake when unplugged, Off, or surplus is below 5 A", async () => {
+  it("does not wake when unplugged, Off, quiet hours, low solar, or rate-limited", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
 
-    assert.equal(
-      shouldWakeAfterAsleepMiss({
-        now: Date.now(),
-        solarEnabled: true,
-        quietHours: false,
-        surplusPollReady: true,
-        budgetBlocked: false,
-        rateLimitedUntil: 0,
-        surplusStartReady: true,
-        lastWakeAttemptAt: 0,
-        wakeCooldownMs: 300_000,
-        vehicleDataPaused: true,
-        knownUnplugged: true,
-      }),
-      false
-    );
+    const guardBase = {
+      now: Date.now(),
+      solarEnabled: true,
+      quietHours: false,
+      surplusPollReady: true,
+      budgetBlocked: false,
+      rateLimitedUntil: 0,
+      surplusStartReady: true,
+      lastWakeAttemptAt: 0,
+      wakeRetryGapMs: 30_000,
+      wakeFailedAttempts: 0,
+      wakeMaxAttempts: 3,
+      vehicleDataPaused: true,
+    };
+
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, knownUnplugged: true }), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, solarEnabled: false }), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, quietHours: true }), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, surplusPollReady: false }), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, rateLimitedUntil: Date.now() + 60_000 }), false);
+    assert.equal(shouldWakeAfterAsleepMiss({ ...guardBase, wakeFailedAttempts: 3 }), false);
+    assert.equal(wakeRetryGapOpen(100_000, 90_000, 30_000), false);
+    assert.equal(wakeRetryGapOpen(100_000 + 30_000, 90_000, 30_000), true);
+    assert.equal(wakeFailedNotice(3), WAKE_NOTICE);
 
     let wakes = 0;
     const tesla = {
@@ -438,5 +637,27 @@ describe("automatic wake_up while solar is on", () => {
     unplugged.setEnabled(true, "dashboard");
     await settle(unpluggedInternal);
     assert.equal(wakes, 0, "known unplugged does not wake on On");
+
+    const limited = new ChargeController(
+      { getSnapshot: async () => solar(4500, 400) } as never,
+      tesla as never,
+      null
+    );
+    const limitedInternal = limited as unknown as {
+      tick(): Promise<void>;
+      tickInFlight: boolean;
+      status: { vehicle: ChargeState | null; teslaWait: string };
+      lastPolledVehicle: ChargeState | null;
+      vehicleDataPaused: boolean;
+    };
+    limitedInternal.status.vehicle = stopped(true);
+    limitedInternal.lastPolledVehicle = stopped(true);
+    limitedInternal.status.teslaWait = "asleep";
+    limitedInternal.vehicleDataPaused = true;
+    limited.noteRateLimit("test");
+    limited.setEnabled(true, "dashboard");
+    await settle(limitedInternal);
+    await limitedInternal.tick();
+    assert.equal(wakes, 0, "rate-limited Tesla never wakes");
   });
 });

@@ -407,7 +407,7 @@ describe("unplugged snapshot does not lock Tesla", () => {
     assert.ok((controller.getStatus().surplusW ?? 0) > 0);
   });
 
-  it("wakes after a failed recovery poll while solar stays on, then honors cooldown", async () => {
+  it("wakes after a failed recovery poll while solar stays on, then honors the retry gap", async () => {
     const { controller, internal, counts } = await setup(() => {
       throw new Error("vehicle unavailable");
     });
@@ -427,7 +427,7 @@ describe("unplugged snapshot does not lock Tesla", () => {
     assert.equal(counts.wakes, 1, "solar on wakes an asleep plugged-in car");
     assert.ok(counts.polls >= 1);
     await internal.tick();
-    assert.equal(counts.wakes, 1, "cooldown blocks a second wake on the next tick");
+    assert.equal(counts.wakes, 1, "retry gap blocks a second wake on the next tick");
     assert.equal(controller.getStatus().vehicleTag, MODEL_X);
   });
 });

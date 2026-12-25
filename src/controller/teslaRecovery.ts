@@ -7,8 +7,10 @@
  * command faster than the configured recovery / command gaps, except one
  * explicit session: the user turned solar charging on (or picked a vehicle).
  * That session polls vehicle_data immediately. While solar charging is On,
- * an asleep car may be woken once per TESLA_WAKE_COOLDOWN_MS so charging
- * can start without another tap. Later automatic retries keep the gap.
+ * an asleep car may be woken up to TESLA_WAKE_MAX_ATTEMPTS times, with
+ * TESLA_WAKE_RETRY_GAP_MS between tries, so charging can start without
+ * another tap. After the last failed attempt, automatic wakes stop until
+ * the owner toggles Solar Off/On, switches vehicle, or the car comes online.
  * A non-billing 403 still uses the full cooldown. Billing EXCEEDED_LIMIT /
  * 402 does not.
  */
@@ -301,9 +303,15 @@ export function surplusReadyToStart(input: {
   return input.aboveStartThresholdCount >= input.stableCyclesToStart;
 }
 
-export function wakeCooldownOpen(now: number, lastWakeAttemptAt: number, wakeCooldownMs: number): boolean {
+export function wakeRetryGapOpen(now: number, lastWakeAttemptAt: number, wakeRetryGapMs: number): boolean {
   if (lastWakeAttemptAt <= 0) return true;
-  return now - lastWakeAttemptAt >= Math.max(wakeCooldownMs, 1);
+  return now - lastWakeAttemptAt >= Math.max(wakeRetryGapMs, 1);
+}
+
+/** Dashboard notice after automatic wake_up gives up. */
+export function wakeFailedNotice(maxAttempts: number): string {
+  const n = Math.max(1, Math.round(maxAttempts));
+  return `Car didn't wake after ${n} attempts — check car signal or Tesla app, then toggle Solar Off/On to retry.`;
 }
 
 export function vehicleDataDayKey(nowMs: number, timeZone: string): string {
@@ -423,7 +431,7 @@ export interface RecoveryPlanInput {
   surplusStartReady?: boolean;
   /** Stop further wake_up after unplugged / charge-complete until state changes. */
   wakeSuppressed?: boolean;
-  wakeCooldownMs?: number;
+  wakeRetryGapMs?: number;
 }
 
 export interface RecoveryPlan {
@@ -506,8 +514,8 @@ export function planRecovery(input: RecoveryPlanInput): RecoveryPlan {
 }
 
 /**
- * wake_up while solar charging is On and the car is asleep. Cooldown,
- * surplus, quiet hours, unplugged, and Tesla holds still apply.
+ * wake_up while solar charging is On and the car is asleep. Retry gap,
+ * attempt cap, surplus, quiet hours, unplugged, and Tesla holds still apply.
  * could_not_wake_buses command retries never call this.
  */
 export function shouldWakeAfterAsleepMiss(input: {
@@ -522,7 +530,9 @@ export function shouldWakeAfterAsleepMiss(input: {
   wakeSuppressed?: boolean;
   surplusStartReady: boolean;
   lastWakeAttemptAt: number;
-  wakeCooldownMs: number;
+  wakeRetryGapMs: number;
+  wakeFailedAttempts: number;
+  wakeMaxAttempts: number;
   vehicleDataPaused: boolean;
   /** Last snapshot says the cable is out. */
   knownUnplugged?: boolean;
@@ -534,7 +544,8 @@ export function shouldWakeAfterAsleepMiss(input: {
   if (input.rateLimitedUntil > input.now || (input.authPausedUntil ?? 0) > input.now) return false;
   if (input.budgetBlocked) return false;
   if (input.suppressWake || input.wakeSuppressed) return false;
-  return wakeCooldownOpen(input.now, input.lastWakeAttemptAt, input.wakeCooldownMs);
+  if (input.wakeFailedAttempts >= Math.max(input.wakeMaxAttempts, 1)) return false;
+  return wakeRetryGapOpen(input.now, input.lastWakeAttemptAt, input.wakeRetryGapMs);
 }
 
 /** True when a vehicle_data / telemetry snapshot shows the car is online. */

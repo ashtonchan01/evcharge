@@ -220,8 +220,11 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
   charging is turned on and telemetry has nothing fresh.
 - While solar charging is On, sends `wake_up` when the car is asleep and
   surplus can sustain 5 A. The same path runs on the On toggle and on later
-  ticks. A cooldown (`TESLA_WAKE_COOLDOWN_MS`, default 5 minutes) blocks
-  repeat wakes.
+  ticks. It tries at most `TESLA_WAKE_MAX_ATTEMPTS` times (default 3), with
+  at least `TESLA_WAKE_RETRY_GAP_MS` (default 30 seconds) between attempts.
+  After the last failed attempt it stops calling `wake_up` and the dashboard
+  shows: "Car didn't wake after 3 attempts — check car signal or Tesla app,
+  then toggle Solar Off/On to retry."
 - Sends `charge_start`, `charge_stop`, and `set_charging_amps` only when
   the integer amp target or the start/stop request actually differs from
   what the car already reports. Start/stop and identical amp repeats (same
@@ -239,9 +242,11 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
   limit. The dashboard shows **Billing limit** and does not wake.
 - Turning solar on reads `vehicle_data` once when telemetry is stale. If
   the car is asleep (or that read / `charge_start` fails because it is
-  offline or asleep) and surplus can sustain 5 A, it sends one `wake_up`,
-  polls `vehicle_data`, and starts charging. Later ticks do the same while
-  solar stays On, subject to the wake cooldown. A hold still blocks the wake.
+  offline or asleep) and surplus can sustain 5 A, it sends `wake_up`,
+  polls `vehicle_data`, and starts charging. Later ticks retry while
+  solar stays On, up to 3 attempts 30 seconds apart. After 3 failures,
+  automatic wakes stop until Solar is toggled Off then On, the active
+  vehicle is switched, or the car comes online. A hold still blocks the wake.
 - On a billing-cap response (HTTP 402, or an error body about billing /
   payment / quota), `TESLA_API_BUDGET_MODE=auto` pauses paid calls for
   `TESLA_API_BUDGET_COOLDOWN_MS` (6 hours). Set the mode to `on` for the
@@ -252,8 +257,9 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
 
 The dashboard says **Waking car** / **Car asleep** with the real time
 until the next try, **Rate limited** with the 403/429 countdown, or
-**Billing limit** while paid calls are paused. It does not poll Tesla
-faster to make those messages update.
+**Billing limit** while paid calls are paused. After 3 failed wake
+attempts it also shows a notice to check the car and toggle Solar Off/On.
+It does not poll Tesla faster to make those messages update.
 
 ## Dashboard TLS (ev.ashtonchan.com)
 
