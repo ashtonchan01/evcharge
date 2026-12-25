@@ -16,11 +16,29 @@ const log = logger.child({ module: "tesla" });
 export class TeslaApiError extends Error {
   constructor(
     message: string,
-    public readonly status: number
+    public readonly status: number,
+    public readonly retryAfterMs?: number
   ) {
     super(message);
     this.name = "TeslaApiError";
   }
+}
+
+export interface WakeUpResult {
+  online: boolean;
+  state: string;
+}
+
+/** Parse Retry-After as delta-seconds or an HTTP date. */
+export function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const when = Date.parse(trimmed);
+  if (!Number.isFinite(when)) return undefined;
+  return Math.max(0, when - Date.now());
 }
 
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -223,8 +241,13 @@ export class TeslaFleetClient {
 
     if (!res.ok) {
       const body = describeTeslaHttpBody(text);
-      log.error({ status: res.status, method, path, body }, "Tesla vehicle request failed");
-      throw new TeslaApiError(`Tesla request ${method} ${path} failed: HTTP ${res.status} ${body}`, res.status);
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      log.error({ status: res.status, method, path, body, retryAfterMs }, "Tesla vehicle request failed");
+      throw new TeslaApiError(
+        `Tesla request ${method} ${path} failed: HTTP ${res.status} ${body}`,
+        res.status,
+        retryAfterMs
+      );
     }
 
     return parsed as T;
@@ -338,10 +361,25 @@ export class TeslaFleetClient {
     }
   }
 
-  /** Wakes the vehicle if it's asleep. Fleet commands fail silently otherwise. */
-  async wakeUp(): Promise<void> {
-    log.info("Sending wake_up");
-    await this.request("POST", `/api/1/vehicles/${this.vehicleTag}/wake_up`);
+  /**
+   * Wakes the vehicle if it's asleep. Goes to the Fleet API host (same as
+   * vehicle_data), not the signed-command proxy. Returns whether Tesla
+   * reported `state === "online"`.
+   */
+  async wakeUp(vin?: string): Promise<WakeUpResult> {
+    const tag = (vin ?? this.vehicleTag).trim();
+    log.info({ vin: tag }, "Sending wake_up");
+    const res = await this.request<{ response?: { state?: string } }>(
+      "POST",
+      `/api/1/vehicles/${tag}/wake_up`
+    );
+    const state = String(res.response?.state ?? "unknown");
+    const online = state === "online";
+    log.info(
+      { vin: tag, state, online },
+      online ? "wake_up: vehicle reported online" : "wake_up: vehicle not yet online"
+    );
+    return { online, state };
   }
 }
 

@@ -234,6 +234,13 @@ function render(status) {
   $("enabled-toggle").checked = status.override.enabled;
   setText("enabled-label", status.override.enabled ? "On" : "Off");
 
+  const wakeBtn = $("wake-car");
+  if (wakeBtn) {
+    const showWake = Boolean(status.override && status.override.enabled && status.teslaWait === "asleep");
+    if (showWake) wakeBtn.removeAttribute("hidden");
+    else wakeBtn.hidden = true;
+  }
+
   ensureVehicleOption(status.vehicleTag);
 
   const chargeLimitInput = $("charge-limit-input");
@@ -428,6 +435,29 @@ $("enabled-toggle").addEventListener("change", async (e) => {
 
   render(await res.json());
   flash("override-message", enabled ? "On." : "Off. Car stays stopped.");
+});
+
+$("wake-car")?.addEventListener("click", async () => {
+  const button = $("wake-car");
+  if (button) button.disabled = true;
+  try {
+    const res = await fetch("/api/wake", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      flash("override-message", body.error || `Couldn't wake the car (${res.status}).`, { error: true });
+      if (body.override) render(body);
+      return;
+    }
+    render(body);
+    flash("override-message", "Waking the car…");
+  } catch (err) {
+    flash("override-message", `Couldn't wake the car: ${err.message || err}`, { error: true });
+  } finally {
+    if (button) button.disabled = false;
+  }
 });
 
 function urlBase64ToUint8Array(base64String) {

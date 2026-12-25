@@ -108,6 +108,15 @@ export function createApp(controller: ChargeController, tesla: TeslaFleetClient,
     res.json(controller.getStatus());
   });
 
+  app.post("/api/wake", (req, res) => {
+    const result = controller.requestWake(req.header("x-actor") ?? "dashboard");
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, ...controller.getStatus() });
+      return;
+    }
+    res.json(controller.getStatus());
+  });
+
   app.post("/api/buffer", (req, res) => {
     const { bufferW } = req.body as { bufferW?: number };
 

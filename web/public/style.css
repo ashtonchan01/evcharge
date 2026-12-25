@@ -326,6 +326,23 @@ dd { margin: 0; font-weight: 600; text-align: right; font-variant-numeric: tabul
   display: block;
 }
 
+.wake-car {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  border-radius: 999px;
+  color: var(--muted);
+}
+
+.wake-car[hidden] {
+  display: none !important;
+}
+
+.wake-car:hover {
+  color: var(--text);
+}
+
 .panel {
   background: var(--card);
   border: 1px solid var(--card-border);

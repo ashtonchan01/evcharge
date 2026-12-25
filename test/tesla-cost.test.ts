@@ -1550,13 +1550,15 @@ describe("asleep wake with solar surplus", () => {
     };
 
     controller.setEnabled(true, "test");
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(wakes.length, 1, "Solar On wakes once when the enable probe finds the car asleep");
+    assert.ok(polls.length >= 2, "polls before and after wake");
+    assert.equal(internal.vehicleDataPaused, false);
+
     internal.aboveStartThresholdCount = config.stableCyclesToStart;
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
     await internal.tick();
-    assert.equal(wakes.length, 1);
-    assert.ok(polls.length >= 2, "polls before and after wake");
-    assert.equal(internal.vehicleDataPaused, false);
+    assert.equal(wakes.length, 1, "background ticks never wake_up");
   });
 
   it("does not wake when disabled or surplus is below the start threshold", () => {
@@ -1577,6 +1579,7 @@ describe("asleep wake with solar surplus", () => {
         ...base,
         solarEnabled: false,
         surplusStartReady: true,
+        userInitiated: true,
       }),
       false
     );
@@ -1586,6 +1589,7 @@ describe("asleep wake with solar surplus", () => {
         solarEnabled: true,
         surplusPollReady: false,
         surplusStartReady: true,
+        userInitiated: true,
       }),
       false
     );
@@ -1593,9 +1597,11 @@ describe("asleep wake with solar surplus", () => {
       shouldWakeAfterAsleepMiss({
         ...base,
         solarEnabled: true,
-        surplusStartReady: false,
+        surplusStartReady: true,
+        userInitiated: false,
       }),
-      false
+      false,
+      "background ticks never wake"
     );
     assert.equal(
       surplusReadyToStart({
@@ -1624,6 +1630,7 @@ describe("asleep wake with solar surplus", () => {
       lastWakeAttemptAt: 1_000_000 - 60_000,
       wakeCooldownMs: THIRTY_MIN,
       vehicleDataPaused: true,
+      userInitiated: true,
     };
     assert.equal(shouldWakeAfterAsleepMiss(base), false);
     assert.equal(shouldWakeAfterAsleepMiss({ ...base, lastWakeAttemptAt: 1_000_000 - THIRTY_MIN - 1 }), true);
@@ -1690,20 +1697,12 @@ describe("asleep wake with solar surplus", () => {
     for (let i = 0; i < 50 && internal.tickInFlight; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    internal.aboveStartThresholdCount = config.stableCyclesToStart;
-    internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
-    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 5_000;
-    (internal as unknown as { vehicleDataPaused: boolean }).vehicleDataPaused = true;
-
-    await internal.tick();
-    for (let i = 0; i < 50 && internal.tickInFlight; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal(wakes, 1);
+    assert.equal(wakes, 1, "Solar On wakes once when the car is asleep");
     assert.equal(internal.wakeSuppressed, true);
 
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
+    internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 5_000;
     await internal.tick();
-    assert.equal(wakes, 1, "wake stays suppressed while unplugged");
+    assert.equal(wakes, 1, "background ticks never wake, and unplugged stays suppressed");
   });
 });

@@ -89,8 +89,12 @@ const schema = z.object({
   // Minimum gap between direct recovery polls while telemetry is stale, so
   // a vehicle that's offline/deep-asleep doesn't get polled every cycle.
   TESLA_TELEMETRY_RECOVERY_POLL_MS: numeric().default("300000"),
-  // Minimum gap between automatic wake_up attempts while the car is asleep.
-  TESLA_WAKE_COOLDOWN_MS: numeric().default("1800000"),
+  // Minimum gap between user-triggered wake_up attempts (Solar On / Wake car).
+  TESLA_WAKE_COOLDOWN_MS: numeric().default("300000"),
+  // After wake_up reports the car is still asleep/offline, wait this long
+  // before the next vehicle_data poll. Bounded by TESLA_WAKE_POLL_MAX_MS.
+  TESLA_WAKE_POLL_RETRY_MS: numeric().default("7000"),
+  TESLA_WAKE_POLL_MAX_MS: numeric().default("20000"),
   // How long to stop calling Tesla entirely after a non-billing 403
   // (account block / auth-edge). Do not shorten this. The timestamp is
   // written to TESLA_HOLDS_PATH so a pm2 restart cannot clear it and
@@ -220,6 +224,8 @@ export const config = {
     telemetryChargingStaleMs: env.TESLA_TELEMETRY_CHARGING_STALE_MS!,
     telemetryRecoveryPollMs: env.TESLA_TELEMETRY_RECOVERY_POLL_MS!,
     wakeCooldownMs: env.TESLA_WAKE_COOLDOWN_MS!,
+    wakePollRetryMs: env.TESLA_WAKE_POLL_RETRY_MS!,
+    wakePollMaxMs: env.TESLA_WAKE_POLL_MAX_MS!,
     rateLimitCooldownMs: env.TESLA_RATE_LIMIT_COOLDOWN_MS!,
     transientRateLimitCooldownMs: env.TESLA_TRANSIENT_RATE_LIMIT_COOLDOWN_MS!,
     authFailureCooldownMs: env.TESLA_AUTH_FAILURE_COOLDOWN_MS!,

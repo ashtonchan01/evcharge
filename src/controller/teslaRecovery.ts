@@ -6,12 +6,10 @@
  * Streaming telemetry was the cheap path. Nothing in here may poll, wake, or
  * command faster than the configured recovery / command gaps, except one
  * explicit session: the user turned solar charging on (or picked a vehicle).
- * That session polls vehicle_data immediately, and if the car does not
- * answer, wakes once — even inside the recovery gap. Later automatic
- * retries keep the gap. A non-billing 403 still uses the full cooldown.
- * Billing EXCEEDED_LIMIT / 402 does not. `shouldWake` here is only the
- * automatic schedule; the enable-time wake is applied in pollForRecovery
- * so we probe first and wake only if that probe gets nothing.
+ * That session polls vehicle_data immediately. wake_up runs only after an
+ * explicit user action (Solar On or Wake car), never on a background tick.
+ * Later automatic retries keep the gap. A non-billing 403 still uses the
+ * full cooldown. Billing EXCEEDED_LIMIT / 402 does not.
  */
 
 import { carAvailableWatts } from "./chargeRamp.js";
@@ -273,6 +271,7 @@ export function isVehicleDataAsleep(err: unknown): boolean {
   const msg = err.message.toLowerCase();
   if (/asleep|vehicle unavailable|could not wake|offline or asleep/i.test(msg)) return true;
   if (msg.includes("http 408")) return true;
+  if ((status === 500 || msg.includes("http 500")) && /offline|asleep|unavailable/.test(msg)) return true;
   return false;
 }
 
@@ -505,7 +504,11 @@ export function planRecovery(input: RecoveryPlanInput): RecoveryPlan {
   };
 }
 
-/** After an asleep/offline vehicle_data miss while solar charging is active. */
+/**
+ * wake_up is allowed only after an explicit user action (Solar On or Wake
+ * car). Background ticks and could_not_wake_buses retries must pass
+ * userInitiated: false and will never wake.
+ */
 export function shouldWakeAfterAsleepMiss(input: {
   now: number;
   solarEnabled: boolean;
@@ -520,13 +523,26 @@ export function shouldWakeAfterAsleepMiss(input: {
   lastWakeAttemptAt: number;
   wakeCooldownMs: number;
   vehicleDataPaused: boolean;
+  /** True only for Solar On or the dashboard Wake car action. */
+  userInitiated?: boolean;
+  /** Dashboard Wake car may run during quiet hours; Solar On may not. */
+  allowQuietHours?: boolean;
+  /** Last snapshot says the cable is out. */
+  knownUnplugged?: boolean;
+  /** Solar On requires surplus at the 5 A minimum; Wake car does not. */
+  requireSurplus?: boolean;
+  /** Dashboard Wake car click. */
+  explicitWakeClick?: boolean;
 }): boolean {
-  if (!input.solarEnabled || input.quietHours || !input.surplusPollReady) return false;
+  if (!input.userInitiated) return false;
+  if (!input.solarEnabled) return false;
+  if (input.knownUnplugged) return false;
+  if (input.quietHours && !input.allowQuietHours) return false;
+  if (input.requireSurplus !== false && !input.surplusPollReady) return false;
   if (input.rateLimitedUntil > input.now || (input.authPausedUntil ?? 0) > input.now) return false;
   if (input.budgetBlocked) return false;
-  if (input.suppressWake || input.wakeSuppressed) return false;
-  if (!input.surplusStartReady) return false;
-  if (!input.vehicleDataPaused) return false;
+  if (input.suppressWake) return false;
+  if (input.wakeSuppressed && !input.explicitWakeClick) return false;
   return wakeCooldownOpen(input.now, input.lastWakeAttemptAt, input.wakeCooldownMs);
 }
 
