@@ -16,6 +16,7 @@ import { describe, it } from "node:test";
 import type { AddressInfo } from "node:net";
 import {
   ampCommandIsIdenticalRepeat,
+  ampCommandIsLowering,
   ampCommandNeeded,
   ampSendGapOpen,
   budgetBlocksPaidCalls,
@@ -122,6 +123,25 @@ describe("amp commands", () => {
       ampSendGapOpen({ ...base, now: 19_000 + FIVE_MIN, targetAmps: 12 }),
       true
     );
+  });
+
+  it("opens the gap immediately when lowering amps", () => {
+    const base = {
+      commandMinIntervalMs: FIVE_MIN,
+      ampChangeMinIntervalMs: AMP_CHANGE_GAP,
+      commandFailureBackoffMs: FAILURE_BACKOFF,
+      lastCommandedAmps: 12,
+      lastAmpAttemptSucceeded: true,
+      sessionBundleOpen: false,
+      explicitSession: false,
+      lastAmpCommandAt: 19_000,
+      lastAmpAcceptedAt: 19_000,
+      reportedAmps: 12,
+    };
+    assert.equal(ampCommandIsLowering(8, 12, 12), true);
+    assert.equal(ampCommandIsLowering(14, 12, 12), false);
+    assert.equal(ampSendGapOpen({ ...base, now: 20_000, targetAmps: 8 }), true);
+    assert.equal(ampSendGapOpen({ ...base, now: 20_000, targetAmps: 14 }), false);
   });
 
   it("uses a short backoff after a failed amp command", () => {

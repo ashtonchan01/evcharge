@@ -107,9 +107,10 @@ const schema = z.object({
   // set_charging_amps when the integer target matches the last amps Tesla
   // accepted (reported amps may still lag).
   TESLA_COMMAND_MIN_INTERVAL_MS: numeric().default("300000"),
-  // Minimum gap between set_charging_amps calls when the integer target
+  // Minimum gap between set_charging_amps *raises* when the integer target
   // differs from the last amps Tesla accepted (measured from that acceptance).
-  TESLA_AMP_CHANGE_MIN_INTERVAL_MS: numeric().default("60000"),
+  // Lowering is applied on the next control tick and is not held by this gap.
+  TESLA_AMP_CHANGE_MIN_INTERVAL_MS: numeric().default("30000"),
   // After a failed start/stop/amp command, wait this long before retrying
   // (success-path identical repeats use TESLA_COMMAND_MIN_INTERVAL_MS).
   TESLA_COMMAND_FAILURE_BACKOFF_MS: numeric().default("45000"),

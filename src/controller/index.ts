@@ -170,6 +170,11 @@ export class ChargeController extends EventEmitter {
   /** Fast vehicle_data cadence after plug-in / charge_start until Charging or timeout. */
   private plugInBurstActive = false;
   private plugInBurstStartedAt = 0;
+  /**
+   * After a burst timeout, do not immediately re-enter a "starting" burst
+   * off a stale Starting snapshot. Recovery-gap vehicle_data still runs.
+   */
+  private plugInBurstCooldownUntil = 0;
   private lastObservedPluggedIn: boolean | null = null;
   private vehicleDataCountToday = 0;
   private vehicleDataCountDayKey = "";
@@ -439,6 +444,7 @@ export class ChargeController extends EventEmitter {
     this.haveFreshControlState = false;
     this.plugInBurstActive = false;
     this.plugInBurstStartedAt = 0;
+    this.plugInBurstCooldownUntil = 0;
     this.lastObservedPluggedIn = null;
     this.consecutiveFailures = 0;
     this.vehicleDataPaused = false;
@@ -838,6 +844,11 @@ export class ChargeController extends EventEmitter {
 
   private beginPlugInBurst(reason: string): void {
     if (!this.status.override.enabled) return;
+    // A timeout already spent the fast-poll window. Re-entering "starting"
+    // on the next tick off the same stale snapshot is the live 3-minute loop.
+    if (reason === "starting" && Date.now() < this.plugInBurstCooldownUntil) {
+      return;
+    }
     const resetTimer = !this.plugInBurstActive || reason === "plug_in" || reason === "enable_plugged";
     if (!this.plugInBurstActive) log.info({ reason }, "plug-in burst started");
     this.plugInBurstActive = true;
@@ -849,6 +860,9 @@ export class ChargeController extends EventEmitter {
     log.info({ reason }, "plug-in burst finished");
     this.plugInBurstActive = false;
     this.plugInBurstStartedAt = 0;
+    if (reason === "timeout") {
+      this.plugInBurstCooldownUntil = Date.now() + DEFAULT_PLUG_IN_BURST_MAX_MS;
+    }
   }
 
   private paidHoldBlocksPoll(): boolean {
@@ -943,7 +957,9 @@ export class ChargeController extends EventEmitter {
     if (plugInBurstCapReached(burst)) {
       this.endPlugInBurst("timeout");
       this.applyFreshControlFromSession();
-      return this.lastPolledVehicle;
+      // Fall through to recovery / confirm so a timeout does not freeze
+      // Starting until the next burst window.
+      return undefined;
     }
 
     if (this.vehicleDataPaused) {
@@ -1878,6 +1894,67 @@ export class ChargeController extends EventEmitter {
     return true;
   }
 
+  /**
+   * A successful Fleet command proves the car answered. Drop the asleep
+   * vehicle_data pause so plug-in burst / confirm can poll again.
+   */
+  private noteCarReachableAfterCommand(): void {
+    const wasPaused = this.vehicleDataPaused;
+    this.vehicleDataPaused = false;
+    this.consecutiveFailures = 0;
+    if (this.status.teslaWait === "asleep" || this.status.teslaWait === "waking") {
+      this.status.teslaWait = "none";
+      this.status.nextTeslaAttemptAt = null;
+    }
+    if (wasPaused) this.persistHolds();
+  }
+
+  /**
+   * After a command clears a stale asleep latch, read vehicle_data so
+   * Starting can be confirmed as Charging — or charge_start retried if
+   * the car is still Stopped.
+   */
+  private async confirmVehicleAfterReachableCommand(): Promise<void> {
+    const known = this.status.vehicle ?? this.lastPolledVehicle;
+    const needsConfirm =
+      this.chargeStartConfirmPending ||
+      this.plugInBurstActive ||
+      known?.chargingState === "Starting" ||
+      this.status.decision === "charging";
+    if (!needsConfirm) return;
+    if (this.paidHoldBlocksPoll()) return;
+    if (!this.surplusPollReady()) return;
+    if (!this.armPaidCall()) return;
+
+    const polled = await this.pollDirect("command_reachable_confirm");
+    if (!polled) return;
+
+    this.status.vehicle = polled;
+    this.haveFreshControlState = true;
+    this.status.teslaWait = "none";
+    this.status.nextTeslaAttemptAt = null;
+    this.notePlugInObservation(polled.pluggedIn, polled.chargingState, "poll");
+
+    if (polled.chargingState === "Charging" || polled.chargingState === "Starting") {
+      this.clearChargeStartConfirm("command_reachable");
+      return;
+    }
+    if (this.terminalChargeState(polled.chargingState, polled.pluggedIn)) {
+      this.clearChargeStartConfirm("terminal_state");
+      return;
+    }
+    const surplusW = this.status.surplusW;
+    const surplusOk = surplusW !== null && surplusW >= config.minSurplusStartW;
+    if (
+      this.status.override.enabled &&
+      polled.pluggedIn &&
+      !chargingSessionActive(polled.chargingState) &&
+      (this.status.decision === "charging" || surplusOk)
+    ) {
+      await this.sendStart();
+    }
+  }
+
   private explicitSession = false;
 
   private holdNote(prefix: string, lastAt: number): string {
@@ -1932,6 +2009,7 @@ export class ChargeController extends EventEmitter {
       await this.tesla.startCharging();
       this.lastStartCommandAt = Date.now();
       this.lastStartAttemptSucceeded = true;
+      this.noteCarReachableAfterCommand();
       this.markAmpRaiseGate();
       // Mirror markChargingStopped: patch display immediately, then try one
       // vehicle_data confirm so State / volts / amps leave the pre-start
@@ -1990,6 +2068,7 @@ export class ChargeController extends EventEmitter {
       await this.tesla.stopCharging();
       this.lastStopCommandAt = Date.now();
       this.lastStopAttemptSucceeded = true;
+      this.noteCarReachableAfterCommand();
       this.clearChargeStartConfirm("charge_stop");
       return "sent";
     } catch (err) {
@@ -2023,6 +2102,7 @@ export class ChargeController extends EventEmitter {
         explicitSession: this.explicitSession,
         plugInBurstActive: this.plugInBurstActive,
         minChargeAmps: config.minChargeAmps,
+        reportedAmps,
       })
     ) {
       return "held";
@@ -2035,9 +2115,12 @@ export class ChargeController extends EventEmitter {
       this.lastAmpAcceptedAt = acceptedAt;
       this.lastAmpAttemptSucceeded = true;
       this.lastCommandedAmps = rounded;
+      const wasPaused = this.vehicleDataPaused || this.status.teslaWait === "asleep";
+      this.noteCarReachableAfterCommand();
       if (rounded > reportedAmps) this.markAmpRaiseGate();
       if (this.status.vehicle) this.status.vehicle = { ...this.status.vehicle, chargeAmps: rounded };
       if (this.lastPolledVehicle) this.lastPolledVehicle = { ...this.lastPolledVehicle, chargeAmps: rounded };
+      if (wasPaused) await this.confirmVehicleAfterReachableCommand();
       return "sent";
     } catch (err) {
       this.lastAmpCommandAt = Date.now();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AMP_RAISE_SOLAR_GATE_JITTER_MS,
   AMP_RAISE_SOLAR_GATE_MS,
   ampRaiseBlockedUntilSolarMs,
   carAvailableWatts,
@@ -40,9 +41,23 @@ describe("chargeRamp amps from solar surplus", () => {
     const commandSolarMs = 1_000_000;
     const blockedUntil = ampRaiseBlockedUntilSolarMs(commandSolarMs, AMP_RAISE_SOLAR_GATE_MS);
     assert.equal(blockedUntil, commandSolarMs + AMP_RAISE_SOLAR_GATE_MS);
-    assert.equal(solarSampleAllowsAmpRaise(commandSolarMs + AMP_RAISE_SOLAR_GATE_MS - 1, blockedUntil), false);
+    assert.equal(
+      solarSampleAllowsAmpRaise(commandSolarMs + AMP_RAISE_SOLAR_GATE_MS - AMP_RAISE_SOLAR_GATE_JITTER_MS - 1, blockedUntil),
+      false
+    );
+    assert.equal(
+      solarSampleAllowsAmpRaise(commandSolarMs + AMP_RAISE_SOLAR_GATE_MS - AMP_RAISE_SOLAR_GATE_JITTER_MS, blockedUntil),
+      true
+    );
     assert.equal(solarSampleAllowsAmpRaise(commandSolarMs + AMP_RAISE_SOLAR_GATE_MS, blockedUntil), true);
     assert.equal(solarSampleAllowsAmpRaise(0, 0), true);
+  });
+
+  it("allows a 29.x s GoodWe sample so a 30 s poll loop does not skip a raise tick", () => {
+    const commandSolarMs = 2_000_000;
+    const blockedUntil = ampRaiseBlockedUntilSolarMs(commandSolarMs);
+    assert.equal(solarSampleAllowsAmpRaise(commandSolarMs + 29_200, blockedUntil), true);
+    assert.equal(solarSampleAllowsAmpRaise(commandSolarMs + 24_000, blockedUntil), false);
   });
 
   it("allows immediate decrease when import shrinks available amps", () => {

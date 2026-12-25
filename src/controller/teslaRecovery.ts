@@ -100,6 +100,22 @@ export function ampCommandIsIdenticalRepeat(targetAmps: number, lastCommandedAmp
   return Math.round(targetAmps) === Math.round(lastCommandedAmps);
 }
 
+/**
+ * True when the new target is below the car's current rate. Lowering is the
+ * safe direction (clouds / extra house load) and must not wait out the raise gap.
+ */
+export function ampCommandIsLowering(
+  targetAmps: number,
+  reportedAmps: number,
+  lastCommandedAmps: number | null
+): boolean {
+  if (!Number.isFinite(targetAmps)) return false;
+  const target = Math.round(targetAmps);
+  if (Number.isFinite(reportedAmps)) return target < Math.round(reportedAmps);
+  if (lastCommandedAmps === null || !Number.isFinite(lastCommandedAmps)) return false;
+  return target < Math.round(lastCommandedAmps);
+}
+
 export function commandGapElapsed(now: number, lastAt: number, minIntervalMs: number): boolean {
   if (lastAt <= 0) return true;
   return now - lastAt >= minIntervalMs;
@@ -177,6 +193,7 @@ export function ampSendGapOpen(input: {
   explicitSession: boolean;
   plugInBurstActive?: boolean;
   minChargeAmps?: number;
+  reportedAmps?: number;
 }): boolean {
   if (input.explicitSession || input.sessionBundleOpen) return true;
   if (input.plugInBurstActive && input.minChargeAmps !== undefined) {
@@ -199,6 +216,9 @@ export function ampSendGapOpen(input: {
   }
   if (!input.lastAmpAttemptSucceeded && input.lastAmpCommandAt > 0) {
     return commandGapElapsed(input.now, input.lastAmpCommandAt, input.commandFailureBackoffMs);
+  }
+  if (ampCommandIsLowering(input.targetAmps, input.reportedAmps ?? Number.NaN, input.lastCommandedAmps)) {
+    return true;
   }
   return commandGapElapsed(input.now, input.lastAmpAcceptedAt, input.ampChangeMinIntervalMs);
 }

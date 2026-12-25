@@ -224,8 +224,9 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
   the integer amp target or the start/stop request actually differs from
   what the car already reports. Start/stop and identical amp repeats (same
   target Tesla already accepted) respect `TESLA_COMMAND_MIN_INTERVAL_MS`.
-  A new amp target while charging may be sent at most once per
-  `TESLA_AMP_CHANGE_MIN_INTERVAL_MS` (from the last accepted command).
+  A new *higher* amp target while charging may be sent at most once per
+  `TESLA_AMP_CHANGE_MIN_INTERVAL_MS` (from the last accepted command;
+  default 30 s). Lowering amps is applied on the next control tick.
   Failed commands retry after `TESLA_COMMAND_FAILURE_BACKOFF_MS`.
 - On a non-billing HTTP 403, pauses **all** Tesla calls for
   `TESLA_RATE_LIMIT_COOLDOWN_MS` (30 minutes). A plain 429 pauses for
