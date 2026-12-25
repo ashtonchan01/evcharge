@@ -1558,7 +1558,7 @@ describe("asleep wake with solar surplus", () => {
     internal.aboveStartThresholdCount = config.stableCyclesToStart;
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 1_000;
     await internal.tick();
-    assert.equal(wakes.length, 1, "background ticks never wake_up");
+    assert.equal(wakes.length, 1, "cooldown blocks another wake_up on the next tick");
   });
 
   it("does not wake when disabled or surplus is below the start threshold", () => {
@@ -1579,7 +1579,6 @@ describe("asleep wake with solar surplus", () => {
         ...base,
         solarEnabled: false,
         surplusStartReady: true,
-        userInitiated: true,
       }),
       false
     );
@@ -1589,7 +1588,6 @@ describe("asleep wake with solar surplus", () => {
         solarEnabled: true,
         surplusPollReady: false,
         surplusStartReady: true,
-        userInitiated: true,
       }),
       false
     );
@@ -1598,10 +1596,9 @@ describe("asleep wake with solar surplus", () => {
         ...base,
         solarEnabled: true,
         surplusStartReady: true,
-        userInitiated: false,
       }),
-      false,
-      "background ticks never wake"
+      true,
+      "solar on and surplus ready may wake on a tick"
     );
     assert.equal(
       surplusReadyToStart({
@@ -1630,7 +1627,6 @@ describe("asleep wake with solar surplus", () => {
       lastWakeAttemptAt: 1_000_000 - 60_000,
       wakeCooldownMs: THIRTY_MIN,
       vehicleDataPaused: true,
-      userInitiated: true,
     };
     assert.equal(shouldWakeAfterAsleepMiss(base), false);
     assert.equal(shouldWakeAfterAsleepMiss({ ...base, lastWakeAttemptAt: 1_000_000 - THIRTY_MIN - 1 }), true);
@@ -1703,6 +1699,6 @@ describe("asleep wake with solar surplus", () => {
     internal.lastFallbackAttemptAt = Date.now() - config.tesla.telemetryRecoveryPollMs - 5_000;
     internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 5_000;
     await internal.tick();
-    assert.equal(wakes, 1, "background ticks never wake, and unplugged stays suppressed");
+    assert.equal(wakes, 1, "unplugged stays suppressed so later ticks do not wake");
   });
 });

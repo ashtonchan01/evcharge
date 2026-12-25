@@ -16,7 +16,6 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AddressInfo } from "node:net";
 import { shouldWakeAfterAsleepMiss } from "../src/controller/teslaRecovery.ts";
 
 const { TeslaApiError, TeslaFleetClient, parseRetryAfterMs } = await import("../src/tesla/client.ts");
@@ -124,7 +123,7 @@ describe("TeslaFleetClient.wakeUp", () => {
   });
 });
 
-describe("user-triggered wake_up", () => {
+describe("automatic wake_up while solar is on", () => {
   it("wakes once on Solar On while asleep, polls, and starts charging", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
@@ -258,7 +257,7 @@ describe("user-triggered wake_up", () => {
     assert.equal(internal.vehicleDataPaused, false);
   });
 
-  it("enforces TESLA_WAKE_COOLDOWN_MS so a second On/Wake cannot spam wake_up", async () => {
+  it("enforces TESLA_WAKE_COOLDOWN_MS so later ticks cannot spam wake_up", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
     const { config } = await import("../src/config.ts");
@@ -283,50 +282,50 @@ describe("user-triggered wake_up", () => {
       null
     );
     const internal = controller as unknown as {
+      tick(): Promise<void>;
       tickInFlight: boolean;
       lastWakeAttemptAt: number;
-      vehicleDataPaused: boolean;
-      status: { teslaWait: string };
     };
 
     controller.setEnabled(true, "dashboard");
     await settle(internal);
     assert.equal(wakes, 1);
 
+    await internal.tick();
+    assert.equal(wakes, 1, "cooldown blocks a second wake_up on the next tick");
+
     controller.setEnabled(false, "dashboard");
     await settle(internal);
     controller.setEnabled(true, "dashboard");
     await settle(internal);
-    assert.equal(wakes, 1, "cooldown blocks a second wake_up");
-
-    internal.vehicleDataPaused = true;
-    internal.status.teslaWait = "asleep";
-    const blocked = controller.requestWake("dashboard");
-    assert.equal(blocked.ok, false);
-    if (!blocked.ok) assert.equal(blocked.status, 429);
+    assert.equal(wakes, 1, "cooldown still blocks wake_up after toggling On again");
 
     internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 1_000;
-    const allowed = controller.requestWake("dashboard");
-    assert.equal(allowed.ok, true);
-    await settle(internal);
-    assert.equal(wakes, 2, "wake is allowed after the cooldown");
+    await internal.tick();
+    assert.equal(wakes, 2, "wake is allowed after the cooldown while solar stays on");
   });
 
-  it("never calls wake_up on background ticks", async () => {
+  it("wakes on a later tick while solar is already on and the car is asleep", async () => {
     useFreshHoldsFile();
     const { ChargeController } = await import("../src/controller/index.ts");
+    let online = false;
     let wakes = 0;
+    const starts: number[] = [];
     const tesla = {
       getVehicleTag: () => VIN,
       setVehicleTag() {},
       async getChargeState() {
-        throw asleepError();
+        if (!online) throw asleepError();
+        return { ...stopped(true), timestamp: new Date() };
       },
       async wakeUp() {
         wakes += 1;
+        online = true;
         return { online: true, state: "online" };
       },
-      async startCharging() {},
+      async startCharging() {
+        starts.push(Date.now());
+      },
       async stopCharging() {},
       async setChargeAmps() {},
     };
@@ -340,16 +339,20 @@ describe("user-triggered wake_up", () => {
       tickInFlight: boolean;
       vehicleDataPaused: boolean;
       lastWakeAttemptAt: number;
-      status: { override: { enabled: boolean }; teslaWait: string };
+      status: { override: { enabled: boolean }; teslaWait: string; vehicle: ChargeState | null };
+      lastPolledVehicle: ChargeState | null;
     };
 
     internal.status.override.enabled = true;
     internal.vehicleDataPaused = true;
     internal.status.teslaWait = "asleep";
+    internal.status.vehicle = stopped(true);
+    internal.lastPolledVehicle = stopped(true);
     internal.lastWakeAttemptAt = 0;
     await internal.tick();
-    await internal.tick();
-    assert.equal(wakes, 0, "background ticks must not wake_up");
+    assert.equal(wakes, 1, "a normal tick wakes the car while solar stays on");
+    assert.equal(internal.vehicleDataPaused, false);
+    assert.ok(starts.length >= 1, "charging starts after the automatic wake");
   });
 
   it("does not wake when unplugged, Off, or surplus is below 5 A", async () => {
@@ -368,7 +371,6 @@ describe("user-triggered wake_up", () => {
         lastWakeAttemptAt: 0,
         wakeCooldownMs: 300_000,
         vehicleDataPaused: true,
-        userInitiated: true,
         knownUnplugged: true,
       }),
       false
@@ -436,76 +438,5 @@ describe("user-triggered wake_up", () => {
     unplugged.setEnabled(true, "dashboard");
     await settle(unpluggedInternal);
     assert.equal(wakes, 0, "known unplugged does not wake on On");
-  });
-
-  it("POST /api/wake respects cooldown and wakes the active vehicle", async () => {
-    useFreshHoldsFile();
-    const { ChargeController } = await import("../src/controller/index.ts");
-    const { createApp } = await import("../src/server/index.ts");
-    const { config } = await import("../src/config.ts");
-
-    let online = false;
-    const wakes: string[] = [];
-    const tesla = {
-      getVehicleTag: () => VIN,
-      setVehicleTag() {},
-      async getChargeState() {
-        if (!online) throw asleepError();
-        return { ...stopped(true), timestamp: new Date() };
-      },
-      async wakeUp(vin?: string) {
-        wakes.push(vin ?? VIN);
-        online = true;
-        return { online: true, state: "online" };
-      },
-      async startCharging() {},
-      async stopCharging() {},
-      async setChargeAmps() {},
-    };
-    const controller = new ChargeController(
-      { getSnapshot: async () => solar(4500, 400) } as never,
-      tesla as never,
-      null
-    );
-    const internal = controller as unknown as {
-      tickInFlight: boolean;
-      vehicleDataPaused: boolean;
-      lastWakeAttemptAt: number;
-      status: { override: { enabled: boolean }; teslaWait: string; vehicle: ChargeState | null };
-      lastPolledVehicle: ChargeState | null;
-    };
-    internal.status.override.enabled = true;
-    internal.status.teslaWait = "asleep";
-    internal.vehicleDataPaused = true;
-    internal.status.vehicle = stopped(true);
-    internal.lastPolledVehicle = stopped(true);
-
-    const app = createApp(controller, tesla as never, { getPublicKey: () => null, isEnabled: () => false } as never);
-    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
-      const listening = app.listen(0, "127.0.0.1", () => resolve(listening));
-    });
-    try {
-      const port = (server.address() as AddressInfo).port;
-      const first = await fetch(`http://127.0.0.1:${port}/api/wake`, { method: "POST" });
-      assert.equal(first.status, 200);
-      await settle(internal);
-      assert.equal(wakes.length, 1);
-      assert.equal(wakes[0], VIN);
-
-      online = false;
-      internal.vehicleDataPaused = true;
-      internal.status.teslaWait = "asleep";
-      const second = await fetch(`http://127.0.0.1:${port}/api/wake`, { method: "POST" });
-      assert.equal(second.status, 429);
-      assert.equal(wakes.length, 1, "cooldown blocks a second POST /api/wake");
-
-      internal.lastWakeAttemptAt = Date.now() - config.tesla.wakeCooldownMs - 1_000;
-      const third = await fetch(`http://127.0.0.1:${port}/api/wake`, { method: "POST" });
-      assert.equal(third.status, 200);
-      await settle(internal);
-      assert.equal(wakes.length, 2);
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-    }
   });
 });

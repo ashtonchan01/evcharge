@@ -407,7 +407,7 @@ describe("unplugged snapshot does not lock Tesla", () => {
     assert.ok((controller.getStatus().surplusW ?? 0) > 0);
   });
 
-  it("pauses vehicle_data after a failed recovery poll and never wakes", async () => {
+  it("wakes after a failed recovery poll while solar stays on, then honors cooldown", async () => {
     const { controller, internal, counts } = await setup(() => {
       throw new Error("vehicle unavailable");
     });
@@ -424,12 +424,10 @@ describe("unplugged snapshot does not lock Tesla", () => {
     internal.consecutiveFailures = 0;
     agePollClock(internal, config.tesla.telemetryRecoveryPollMs);
     await internal.tick();
-    assert.equal(counts.polls, 1);
-    assert.equal(counts.wakes, 0);
-    assert.equal(controller.getStatus().teslaWait, "asleep");
-    agePollClock(internal, config.tesla.telemetryRecoveryPollMs);
+    assert.equal(counts.wakes, 1, "solar on wakes an asleep plugged-in car");
+    assert.ok(counts.polls >= 1);
     await internal.tick();
-    assert.equal(counts.polls, 1, "no timer retry while paused");
+    assert.equal(counts.wakes, 1, "cooldown blocks a second wake on the next tick");
     assert.equal(controller.getStatus().vehicleTag, MODEL_X);
   });
 });

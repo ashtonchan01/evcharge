@@ -89,7 +89,7 @@ const schema = z.object({
   // Minimum gap between direct recovery polls while telemetry is stale, so
   // a vehicle that's offline/deep-asleep doesn't get polled every cycle.
   TESLA_TELEMETRY_RECOVERY_POLL_MS: numeric().default("300000"),
-  // Minimum gap between user-triggered wake_up attempts (Solar On / Wake car).
+  // Minimum gap between automatic wake_up attempts while solar charging is On.
   TESLA_WAKE_COOLDOWN_MS: numeric().default("300000"),
   // After wake_up reports the car is still asleep/offline, wait this long
   // before the next vehicle_data poll. Bounded by TESLA_WAKE_POLL_MAX_MS.

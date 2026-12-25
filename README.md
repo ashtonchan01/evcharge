@@ -218,9 +218,10 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
   A direct poll runs at most every `TESLA_TELEMETRY_RECOVERY_POLL_MS`
   (5 minutes) while telemetry is stale, plus **one** poll when solar
   charging is turned on and telemetry has nothing fresh.
-- Sends `wake_up` only when you turn solar charging on or tap **Wake car**.
-  Background ticks never wake the car. A cooldown (`TESLA_WAKE_COOLDOWN_MS`,
-  default 5 minutes) blocks repeat wakes.
+- While solar charging is On, sends `wake_up` when the car is asleep and
+  surplus can sustain 5 A. The same path runs on the On toggle and on later
+  ticks. A cooldown (`TESLA_WAKE_COOLDOWN_MS`, default 5 minutes) blocks
+  repeat wakes.
 - Sends `charge_start`, `charge_stop`, and `set_charging_amps` only when
   the integer amp target or the start/stop request actually differs from
   what the car already reports. Start/stop and identical amp repeats (same
@@ -239,9 +240,8 @@ are not. As of the October 2026 bill the $16 monthly discount was used up
 - Turning solar on reads `vehicle_data` once when telemetry is stale. If
   the car is asleep (or that read / `charge_start` fails because it is
   offline or asleep) and surplus can sustain 5 A, it sends one `wake_up`,
-  polls `vehicle_data`, and starts charging. A hold still blocks the wake.
-  If the car is already asleep while solar is on, **Wake car** appears on
-  the dashboard and calls `POST /api/wake`.
+  polls `vehicle_data`, and starts charging. Later ticks do the same while
+  solar stays On, subject to the wake cooldown. A hold still blocks the wake.
 - On a billing-cap response (HTTP 402, or an error body about billing /
   payment / quota), `TESLA_API_BUDGET_MODE=auto` pauses paid calls for
   `TESLA_API_BUDGET_COOLDOWN_MS` (6 hours). Set the mode to `on` for the
