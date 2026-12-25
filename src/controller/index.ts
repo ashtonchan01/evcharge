@@ -133,6 +133,8 @@ export class ChargeController extends EventEmitter {
   private tickInFlight = false;
   /** User turned solar on. One vehicle_data/wake is allowed inside the slow gap. */
   private sessionProbePending = false;
+  /** charge_start already retried once after a wake this tick. */
+  private startWakeRetried = false;
   /** User turned solar on during a billing hold. One paid bundle, then pause again. */
   private sessionCredit = false;
   /** True after the credit is consumed, until this tick finishes. */
@@ -374,8 +376,12 @@ export class ChargeController extends EventEmitter {
     }
     if (kind !== "rate_limit") return;
     // 429 is a transient throttle. A non-auth 403 keeps the long cooldown.
-    // Neither path calls wake_up to "check again".
-    const cooldown = err.status === 429 ? config.tesla.transientRateLimitCooldownMs : config.tesla.rateLimitCooldownMs;
+    // Neither path calls wake_up to "check again". Honor Retry-After when
+    // Tesla asks for a longer pause than the configured cooldown.
+    const baseCooldown =
+      err.status === 429 ? config.tesla.transientRateLimitCooldownMs : config.tesla.rateLimitCooldownMs;
+    const retryAfterMs = err.retryAfterMs ?? 0;
+    const cooldown = retryAfterMs > baseCooldown ? retryAfterMs : baseCooldown;
     this.noteRateLimit(source, cooldown);
   }
 
@@ -465,6 +471,34 @@ export class ChargeController extends EventEmitter {
     }
     this.emitUpdate();
     if (this.status.override.enabled) void this.tick();
+  }
+
+  private knownUnplugged(): boolean {
+    const vehicle = this.status.vehicle ?? this.lastPolledVehicle;
+    return Boolean(vehicle && vehicle.pluggedIn === false);
+  }
+
+  private carKnownAsleep(): boolean {
+    return this.status.teslaWait === "asleep" || this.vehicleDataPaused || this.consecutiveFailures > 0;
+  }
+
+  private canAutoWakeNow(): boolean {
+    return shouldWakeAfterAsleepMiss({
+      now: Date.now(),
+      solarEnabled: this.status.override.enabled,
+      quietHours: this.isWithinQuietHours(Date.now()),
+      surplusPollReady: this.surplusPollReady(),
+      budgetBlocked: this.budgetHoldActive(),
+      rateLimitedUntil: this.rateLimitedUntil,
+      authPausedUntil: this.authPausedUntil,
+      suppressWake: this.suppressWake,
+      wakeSuppressed: this.wakeSuppressed,
+      surplusStartReady: this.surplusStartReady(this.status.surplusW),
+      lastWakeAttemptAt: this.lastWakeAttemptAt,
+      wakeCooldownMs: config.tesla.wakeCooldownMs,
+      vehicleDataPaused: this.vehicleDataPaused,
+      knownUnplugged: this.knownUnplugged(),
+    });
   }
 
   /**
@@ -592,6 +626,7 @@ export class ChargeController extends EventEmitter {
     } finally {
       this.sessionBundleOpen = false;
       this.explicitSession = false;
+      this.startWakeRetried = false;
       this.tickInFlight = false;
     }
 
@@ -671,26 +706,9 @@ export class ChargeController extends EventEmitter {
     const plan = this.recoveryPlan(now, hintFresh);
     this.publishTeslaWait(plan);
 
-    if (
-      !hintFresh &&
-      this.vehicleDataPaused &&
-      !this.sessionProbePending &&
-      shouldWakeAfterAsleepMiss({
-        now,
-        solarEnabled: this.status.override.enabled,
-        quietHours: this.isWithinQuietHours(now),
-        surplusPollReady: this.surplusPollReady(),
-        budgetBlocked: this.budgetHoldActive(),
-        rateLimitedUntil: this.rateLimitedUntil,
-        authPausedUntil: this.authPausedUntil,
-        suppressWake: this.suppressWake,
-        wakeSuppressed: this.wakeSuppressed,
-        surplusStartReady: this.surplusStartReady(this.status.surplusW),
-        lastWakeAttemptAt: this.lastWakeAttemptAt,
-        wakeCooldownMs: config.tesla.wakeCooldownMs,
-        vehicleDataPaused: this.vehicleDataPaused,
-      })
-    ) {
+    // Solar On and the car is already known asleep: wake, then poll.
+    // The same path runs on the enable tick and on later ticks while On.
+    if (this.carKnownAsleep() && this.canAutoWakeNow()) {
       await this.attemptWakeAndPoll();
       if (this.haveFreshControlState && this.lastPolledVehicle) {
         const follow = this.recoveryPlan(Date.now(), hintFresh);
@@ -1311,24 +1329,7 @@ export class ChargeController extends EventEmitter {
     this.suppressWake = false;
     this.haveFreshControlState = false;
 
-    const now = Date.now();
-    if (
-      shouldWakeAfterAsleepMiss({
-        now,
-        solarEnabled: this.status.override.enabled,
-        quietHours: this.isWithinQuietHours(now),
-        surplusPollReady: this.surplusPollReady(),
-        budgetBlocked: this.budgetHoldActive(),
-        rateLimitedUntil: this.rateLimitedUntil,
-        authPausedUntil: this.authPausedUntil,
-        suppressWake: this.suppressWake,
-        wakeSuppressed: this.wakeSuppressed,
-        surplusStartReady: this.surplusStartReady(this.status.surplusW),
-        lastWakeAttemptAt: this.lastWakeAttemptAt,
-        wakeCooldownMs: config.tesla.wakeCooldownMs,
-        vehicleDataPaused: this.vehicleDataPaused,
-      })
-    ) {
+    if (this.canAutoWakeNow()) {
       await this.attemptWakeAndPoll();
     }
 
@@ -1343,37 +1344,85 @@ export class ChargeController extends EventEmitter {
     }
   }
 
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private applyPostWakePoll(afterWake: VehicleChargeState): void {
+    this.haveFreshControlState = true;
+    this.vehicleDataPaused = false;
+    this.consecutiveFailures = 0;
+    this.status.vehicle = afterWake;
+    this.status.teslaWait = "none";
+    this.status.nextTeslaAttemptAt = null;
+    this.noteWakeTerminalState(afterWake);
+    this.aboveStartThresholdCount = Math.max(this.aboveStartThresholdCount, config.stableCyclesToStart);
+    if (afterWake.pluggedIn && !this.terminalChargeState(afterWake.chargingState, afterWake.pluggedIn)) {
+      this.beginPlugInBurst("auto_wake");
+    }
+  }
+
   private async attemptWakeAndPoll(): Promise<void> {
+    if (!this.canAutoWakeNow()) return;
     if (!this.armPaidCall()) {
       this.publishBlockStatus();
       return;
     }
+    this.sessionProbePending = false;
     this.lastWakeAttemptAt = Date.now();
     this.status.teslaWait = "waking";
     this.status.nextTeslaAttemptAt = new Date(this.lastWakeAttemptAt + config.tesla.wakeCooldownMs);
+    let online = false;
     try {
-      await this.tesla.wakeUp();
+      const result = await this.tesla.wakeUp(this.tesla.getVehicleTag());
+      online = result?.online === true || result === undefined;
+      log.info(
+        { vin: this.tesla.getVehicleTag(), online, state: result?.state ?? "unknown" },
+        online ? "wake_up succeeded — polling vehicle_data" : "wake_up sent — waiting for the car to come online"
+      );
     } catch (err) {
       this.observeTeslaError("wake_up", err);
       this.persistHolds();
       return;
     }
 
-    if (!this.armPaidCall()) {
-      this.publishBlockStatus();
-      this.persistHolds();
-      return;
+    // wake_up itself is enough to drop the stale asleep pause so the
+    // following vehicle_data / charge_start are not skipped.
+    this.vehicleDataPaused = false;
+    this.persistHolds();
+
+    const deadline = Date.now() + Math.max(config.tesla.wakePollMaxMs, 1);
+    const retryMs = Math.max(config.tesla.wakePollRetryMs, 1);
+    let firstPoll = true;
+
+    while (Date.now() <= deadline) {
+      if (!firstPoll || !online) {
+        const waitMs = Math.min(retryMs, Math.max(0, deadline - Date.now()));
+        if (waitMs > 0) await this.sleep(waitMs);
+      }
+      firstPoll = false;
+
+      if (!this.armPaidCall()) {
+        this.publishBlockStatus();
+        this.persistHolds();
+        return;
+      }
+
+      const afterWake = await this.pollDirect("post_wake");
+      if (afterWake) {
+        this.applyPostWakePoll(afterWake);
+        this.persistHolds();
+        return;
+      }
+      if (Date.now() < this.rateLimitedUntil || Date.now() < this.authPausedUntil) {
+        this.persistHolds();
+        return;
+      }
+      if (online) break;
     }
 
-    const afterWake = await this.pollDirect("post_wake");
-    if (afterWake) {
-      this.haveFreshControlState = true;
-      this.vehicleDataPaused = false;
-      this.consecutiveFailures = 0;
-      this.status.teslaWait = "none";
-      this.status.nextTeslaAttemptAt = null;
-      this.noteWakeTerminalState(afterWake);
-    }
+    this.vehicleDataPaused = true;
+    this.status.teslaWait = "asleep";
     this.persistHolds();
   }
 
@@ -2026,6 +2075,32 @@ export class ChargeController extends EventEmitter {
       this.observeTeslaError("charge_start", err);
       log.warn({ err: String(err) }, "applyCharge failed");
       this.status.lastError = `Failed to start charging: ${err instanceof Error ? err.message : String(err)}`;
+      if (!this.startWakeRetried && isVehicleDataAsleep(err) && this.canAutoWakeNow()) {
+        this.startWakeRetried = true;
+        log.info("charge_start failed because the car is asleep — waking while solar charging is on");
+        await this.attemptWakeAndPoll();
+        if (this.haveFreshControlState) {
+          try {
+            await this.tesla.startCharging();
+            this.lastStartCommandAt = Date.now();
+            this.lastStartAttemptSucceeded = true;
+            this.noteCarReachableAfterCommand();
+            this.markAmpRaiseGate();
+            this.markChargingStarting();
+            this.chargeStartConfirmPending = true;
+            this.chargeStartConfirmAttempts = 0;
+            this.chargeStartConfirmFirstAt = 0;
+            await this.confirmChargeStartAfterCommand();
+            this.status.lastError = null;
+            return "sent";
+          } catch (retryErr) {
+            this.lastStartCommandAt = Date.now();
+            this.lastStartAttemptSucceeded = false;
+            this.observeTeslaError("charge_start", retryErr);
+            this.status.lastError = `Failed to start charging: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`;
+          }
+        }
+      }
       return "failed";
     }
   }
